@@ -48,9 +48,9 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ slug, name }),
             });
-            const data = (await res.json()) as { error?: string };
+            const data = (await res.json()) as { error?: string; name?: string };
             if (!res.ok) throw new Error(data.error ?? `复制失败 ${res.status}`);
-            setActionTip({ ok: true, text: `已复制 ${name}，去微信聊天框按 Ctrl+V 粘贴即可` });
+            setActionTip({ ok: true, text: `已复制 ${data.name ?? name}，去微信聊天框按 Ctrl+V 粘贴即可` });
         } catch (err) {
             setActionTip({ ok: false, text: err instanceof Error ? err.message : String(err) });
         } finally {

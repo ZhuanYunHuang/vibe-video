@@ -322,14 +322,15 @@ export const listHistory = (projectRoot: string): HistoryItem[] => {
     return items.sort((a, b) => b.updatedAt - a.updatedAt);
 };
 
-export const resolveHistoryFile = (projectRoot: string, slug: string, name: string): { abs: string; contentType: string } | null => {
+export const resolveHistoryFile = (projectRoot: string, slug: string, name: string): { abs: string; contentType: string; title: string } | null => {
     if (!/^[A-Za-z0-9._-]+$/.test(slug) || slug.includes("..")) return null;
     if (path.basename(name) !== name || !name.startsWith(`${slug}-`)) return null;
     const ext = path.extname(name).toLowerCase();
     if (ext !== ".wav" && ext !== ".mp3") return null;
     const abs = path.join(historyRoot(projectRoot), slug, name);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return null;
-    return { abs, contentType: ext === ".mp3" ? "audio/mpeg" : "audio/wav" };
+    const meta = readHistoryMeta(path.join(historyRoot(projectRoot), slug, "meta.json"));
+    return { abs, contentType: ext === ".mp3" ? "audio/mpeg" : "audio/wav", title: meta?.title.trim() || slug };
 };
 
 export const resolveHistoryDir = (projectRoot: string, slug: string): string | null => {
