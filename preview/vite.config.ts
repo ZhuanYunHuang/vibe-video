@@ -2,6 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { audioPlugin } from "./src/separate/server/audio-plugin";
 import { renderPlugin } from "./src/server/render-plugin";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -11,7 +12,7 @@ export default defineConfig({
     root: here,
     base: "/",
     publicDir: path.join(projectRoot, "public"),
-    plugins: [react(), renderPlugin({ projectRoot })],
+    plugins: [react(), renderPlugin({ projectRoot }), audioPlugin({ projectRoot })],
     resolve: {
         dedupe: ["react", "react-dom", "remotion", "@remotion/player", "@remotion/media", "three"],
         alias: { "@src": path.join(projectRoot, "src") },
@@ -22,7 +23,7 @@ export default defineConfig({
         strictPort: true,
         open: true,
         fs: { allow: [projectRoot] },
-        watch: { ignored: ["**/out/**", "**/dist-preview/**"] },
+        watch: { ignored: ["**/out/**", "**/work/**", "**/dist-preview/**"] },
     },
     optimizeDeps: {
         include: [

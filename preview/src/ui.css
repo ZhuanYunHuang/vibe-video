@@ -822,3 +822,9 @@ button.primary:hover {
     background: #11151d;
     border-color: var(--line);
 }
+
+/* ---------- 歌曲分离入口 ---------- */
+
+.home-meta .home-tool {
+    margin-top: 12px;
+}

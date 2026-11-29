@@ -111,3 +111,4 @@ Remove-Item "work\stems","work\audio" -Recurse -Force
 - **`.ncm` 解密后一定要验头部**：`ID3` 是 3 字节，判断时不要拿 4 字节切片去比；音频流密钥流是 256 字节循环（`ks[i] = box[(box[j]+box[(box[j]+j)&0xff])&0xff]`，`j=(i+1)&0xff`），密钥要**去掉 PKCS7 填充**再建盒，否则解出来是噪声。
 - **`.ncm` 元数据 JSON 尾部有填充字节**：`JSON.parse` 前先截取首个 `{` 到末个 `}`。
 - **48kHz 源经 Demucs 会重采样到 44.1kHz**：校验时长看秒数是否一致，别比采样率。
+- **Demucs 直接喂 mp4/m4a/视频容器会失败**：报 `LoadAudioError: ... no channel` + `FFmpeg is not installed`（它的 sphn 解不了这类容器，回退 ffmpeg 又不在 PATH）。**任何非标准音频容器都先用 ffmpeg 转成 44.1kHz 立体声 WAV 再跑 Demucs**，即使文件后缀写着 `.mp3`（常见于 `.m4a.mp3`、视频抽出的音轨）。

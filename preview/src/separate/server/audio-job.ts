@@ -1,0 +1,612 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+export type SeparateMode = "vocals" | "two-stems" | "four-stems";
+
+export type OutputFormat = "wav" | "mp3";
+
+export type SeparateItemInput = {
+    uploadId: string;
+    mode: SeparateMode;
+    format?: OutputFormat;
+    targetBpm?: number;
+};
+
+export type AudioOutput = {
+    stem: string;
+    label: string;
+    wav: string;
+    mp3: string;
+    wavUrl: string;
+    mp3Url: string;
+};
+
+export type AudioJobItem = {
+    uploadId: string;
+    name: string;
+    slug: string;
+    mode: SeparateMode;
+    format: OutputFormat;
+    targetBpm?: number;
+    status: "pending" | "preparing" | "separating" | "encoding" | "done" | "error" | "canceled";
+    stageLabel: string;
+    progress: number;
+    error: string | null;
+    outDir: string | null;
+    outputs: AudioOutput[];
+};
+
+export type AudioJobSnapshot = {
+    jobId: string;
+    status: "running" | "done" | "error" | "canceled";
+    stageLabel: string;
+    progress: number;
+    items: AudioJobItem[];
+};
+
+export type UploadMeta = {
+    name: string;
+    storedName: string;
+};
+
+export type BpmResult = {
+    bpm: number;
+};
+
+export type HistoryOutput = {
+    stem: string;
+    label: string;
+    wavUrl: string;
+    mp3Url: string;
+};
+
+export type HistoryItem = {
+    slug: string;
+    title: string;
+    mode: SeparateMode;
+    updatedAt: number;
+    outDir: string;
+    outputs: HistoryOutput[];
+};
+
+type StemDef = { file: string; stem: string; label: string };
+
+type AudioJobInternal = AudioJobSnapshot & {
+    projectRoot: string;
+    canceled: boolean;
+};
+
+const MAX_ITEMS = 5;
+const BPM_TIMEOUT = 180_000;
+const FFMPEG_TIMEOUT = 10 * 60_000;
+const uploadIdPattern = /^[a-z0-9]{8,32}$/;
+
+let active: AudioJobInternal | null = null;
+let child: ChildProcess | null = null;
+const finished = new Map<string, AudioJobInternal>();
+const bpmCache = new Map<string, BpmResult>();
+
+export const createUploadId = () => randomBytes(8).toString("hex");
+
+export const uploadRoot = (projectRoot: string) => path.join(projectRoot, "work", "upload");
+
+export const uploadDir = (projectRoot: string, uploadId: string) => path.join(uploadRoot(projectRoot), uploadId);
+
+export const isValidUploadId = (uploadId: string) => uploadIdPattern.test(uploadId);
+
+export const readUploadMeta = (projectRoot: string, uploadId: string): UploadMeta | null => {
+    if (!isValidUploadId(uploadId)) return null;
+    const file = path.join(uploadDir(projectRoot, uploadId), "meta.json");
+    if (!fs.existsSync(file)) return null;
+    try {
+        const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+        if (typeof raw.name !== "string" || typeof raw.storedName !== "string") return null;
+        return { name: raw.name, storedName: raw.storedName };
+    } catch {
+        return null;
+    }
+};
+
+export const clearBpmCache = (uploadId: string) => {
+    bpmCache.delete(uploadId);
+};
+
+const tail = (text: string, max = 400) => text.replace(/\r/g, "").trim().slice(-max);
+
+const snapshot = (job: AudioJobInternal): AudioJobSnapshot => {
+    const total = job.items.length;
+    const sum = job.items.reduce((acc, item) => acc + item.progress, 0);
+    const progress = total ? Math.round(sum / total) : 0;
+    const runningItem = job.items.find((item) => ["preparing", "separating", "encoding"].includes(item.status));
+    return {
+        jobId: job.jobId,
+        status: job.status,
+        stageLabel: job.status === "running" ? (runningItem?.stageLabel ?? "准备中") : job.stageLabel,
+        progress: job.status === "done" ? 100 : progress,
+        items: job.items.map((item) => ({ ...item, outputs: item.outputs.map((out) => ({ ...out })) })),
+    };
+};
+
+const findFfmpeg = (projectRoot: string) => {
+    const root = path.join(projectRoot, "node_modules", "@remotion");
+    const exeName = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
+    if (fs.existsSync(root)) {
+        for (const dir of fs.readdirSync(root)) {
+            if (!dir.startsWith("compositor-")) continue;
+            const candidate = path.join(root, dir, exeName);
+            if (fs.existsSync(candidate)) return candidate;
+        }
+    }
+    return "ffmpeg";
+};
+
+const findDemucs = () => {
+    const fromEnv = process.env.DEMUCS_PATH;
+    if (fromEnv) return fromEnv;
+    if (process.platform === "win32") {
+        const local = path.join(process.env.USERPROFILE ?? "C:\\Users\\Administrator", ".local", "bin", "demucs.exe");
+        if (fs.existsSync(local)) return local;
+    }
+    return "demucs";
+};
+
+const killProcessTree = (proc: ChildProcess | null) => {
+    const pid = proc?.pid;
+    if (!pid) return;
+    if (process.platform === "win32") {
+        spawn(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], {
+            windowsHide: true,
+            stdio: "ignore",
+        });
+    } else {
+        proc?.kill("SIGKILL");
+    }
+};
+
+const runProcess = (
+    cmd: string,
+    args: string[],
+    cwd: string,
+    timeoutMs: number,
+    onStderr?: (chunk: string) => void,
+): Promise<{ code: number | null; stdout: string; stderr: string }> =>
+    new Promise((resolve, reject) => {
+        let proc: ChildProcess;
+        try {
+            proc = spawn(cmd, args, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+        } catch (err) {
+            reject(err);
+            return;
+        }
+        child = proc;
+        let stdout = "";
+        let stderr = "";
+        const timer = timeoutMs > 0 ? setTimeout(() => proc.kill(), timeoutMs) : null;
+        const clear = () => {
+            if (timer) clearTimeout(timer);
+            if (child === proc) child = null;
+        };
+        proc.stdout?.on("data", (chunk: Buffer) => {
+            stdout += chunk.toString("utf8");
+            if (stdout.length > 2_000_000) stdout = stdout.slice(-1_000_000);
+        });
+        proc.stderr?.on("data", (chunk: Buffer) => {
+            const text = chunk.toString("utf8");
+            stderr += text;
+            if (stderr.length > 2_000_000) stderr = stderr.slice(-1_000_000);
+            onStderr?.(text);
+        });
+        proc.on("error", (err) => {
+            clear();
+            reject(err);
+        });
+        proc.on("close", (code) => {
+            clear();
+            resolve({ code, stdout, stderr });
+        });
+    });
+
+const slugify = (name: string, fallback: string) => {
+    const base = name.replace(/\.[^.]+$/, "");
+    const slug = base
+        .replace(/[^A-Za-z0-9._-]+/g, "-")
+        .replace(/-+/g, "-")
+        .replace(/^[-.]+|[-.]+$/g, "")
+        .toLowerCase();
+    return slug || fallback;
+};
+
+const atempoChain = (ratio: number) => {
+    const parts: string[] = [];
+    let rest = ratio;
+    while (rest > 2) {
+        parts.push("atempo=2");
+        rest /= 2;
+    }
+    while (rest < 0.5) {
+        parts.push("atempo=0.5");
+        rest /= 0.5;
+    }
+    parts.push(`atempo=${rest.toFixed(5)}`);
+    return parts.join(",");
+};
+
+const stemsOf = (mode: SeparateMode): StemDef[] => {
+    if (mode === "vocals") return [{ file: "vocals.wav", stem: "vocals", label: "人声" }];
+    if (mode === "two-stems") {
+        return [
+            { file: "vocals.wav", stem: "vocals", label: "人声" },
+            { file: "no_vocals.wav", stem: "instrumental", label: "伴奏" },
+        ];
+    }
+    return [
+        { file: "vocals.wav", stem: "vocals", label: "人声" },
+        { file: "drums.wav", stem: "drums", label: "鼓" },
+        { file: "bass.wav", stem: "bass", label: "贝斯" },
+        { file: "other.wav", stem: "other", label: "其他" },
+    ];
+};
+
+const relative = (projectRoot: string, abs: string) => path.relative(projectRoot, abs).replace(/\\/g, "/");
+
+const fileUrl = (jobId: string, name: string) => `/api/audio/file?jobId=${encodeURIComponent(jobId)}&name=${encodeURIComponent(name)}`;
+
+const historyRoot = (projectRoot: string) => path.join(projectRoot, "out", "separate");
+
+const historyFileUrl = (slug: string, name: string) => `/api/audio/history/file?slug=${encodeURIComponent(slug)}&name=${encodeURIComponent(name)}`;
+
+const HISTORY_STEMS = [
+    { stem: "vocals", label: "人声" },
+    { stem: "instrumental", label: "伴奏" },
+    { stem: "drums", label: "鼓" },
+    { stem: "bass", label: "贝斯" },
+    { stem: "other", label: "其他" },
+];
+
+type HistoryMeta = { title: string; mode: SeparateMode; createdAt: number };
+
+const readHistoryMeta = (file: string): HistoryMeta | null => {
+    try {
+        const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+        if (typeof raw.title !== "string" || !raw.title.trim()) return null;
+        if (typeof raw.createdAt !== "number" || !Number.isFinite(raw.createdAt)) return null;
+        if (raw.mode !== "vocals" && raw.mode !== "two-stems" && raw.mode !== "four-stems") return null;
+        return { title: raw.title, mode: raw.mode, createdAt: raw.createdAt };
+    } catch {
+        return null;
+    }
+};
+
+export const listHistory = (projectRoot: string): HistoryItem[] => {
+    const root = historyRoot(projectRoot);
+    if (!fs.existsSync(root)) return [];
+    const items: HistoryItem[] = [];
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const slug = entry.name;
+        const dir = path.join(root, slug);
+        const meta = readHistoryMeta(path.join(dir, "meta.json"));
+        if (!meta) continue;
+        const names = new Set(fs.readdirSync(dir));
+        const outputs = HISTORY_STEMS.flatMap(({ stem, label }) => {
+            const wavName = `${slug}-${stem}.wav`;
+            const mp3Name = `${slug}-${stem}.mp3`;
+            if (!names.has(wavName) && !names.has(mp3Name)) return [];
+            return [
+                {
+                    stem,
+                    label,
+                    wavUrl: names.has(wavName) ? historyFileUrl(slug, wavName) : "",
+                    mp3Url: names.has(mp3Name) ? historyFileUrl(slug, mp3Name) : "",
+                },
+            ];
+        });
+        if (!outputs.length) continue;
+        items.push({ slug, title: meta.title, mode: meta.mode, updatedAt: meta.createdAt, outDir: relative(projectRoot, dir), outputs });
+    }
+    return items.sort((a, b) => b.updatedAt - a.updatedAt);
+};
+
+export const resolveHistoryFile = (projectRoot: string, slug: string, name: string): { abs: string; contentType: string } | null => {
+    if (!/^[A-Za-z0-9._-]+$/.test(slug) || slug.includes("..")) return null;
+    if (path.basename(name) !== name || !name.startsWith(`${slug}-`)) return null;
+    const ext = path.extname(name).toLowerCase();
+    if (ext !== ".wav" && ext !== ".mp3") return null;
+    const abs = path.join(historyRoot(projectRoot), slug, name);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return null;
+    return { abs, contentType: ext === ".mp3" ? "audio/mpeg" : "audio/wav" };
+};
+
+export const detectBpm = async (projectRoot: string, uploadId: string): Promise<BpmResult> => {
+    const cached = bpmCache.get(uploadId);
+    if (cached) return cached;
+    const meta = readUploadMeta(projectRoot, uploadId);
+    if (!meta) throw new Error("上传记录不存在，请重新上传");
+    const source = path.join(uploadDir(projectRoot, uploadId), meta.storedName);
+    if (!fs.existsSync(source)) throw new Error("上传文件已被清理，请重新上传");
+    const script = path.join(projectRoot, "scripts", "analyze-beat.mjs");
+    if (!fs.existsSync(script)) throw new Error("找不到 BPM 分析脚本 scripts/analyze-beat.mjs");
+    const result = await runProcess(process.execPath, [script, source], projectRoot, BPM_TIMEOUT);
+    if (result.code !== 0) throw new Error(`BPM 分析失败：${tail(result.stderr || result.stdout)}`);
+    const bpm = Number(/BPM\s+([\d.]+)/.exec(result.stdout)?.[1]);
+    if (!Number.isFinite(bpm) || bpm <= 0) throw new Error("BPM 分析结果无法解析");
+    const parsed: BpmResult = { bpm };
+    bpmCache.set(uploadId, parsed);
+    return parsed;
+};
+
+const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
+    const meta = readUploadMeta(job.projectRoot, item.uploadId);
+    if (!meta) throw new Error("上传文件不存在，请重新上传");
+    const source = path.join(uploadDir(job.projectRoot, item.uploadId), meta.storedName);
+    if (!fs.existsSync(source)) throw new Error("上传文件已被清理，请重新上传");
+
+    const jobDir = path.join(job.projectRoot, "work", "jobs", job.jobId, item.slug);
+    fs.mkdirSync(jobDir, { recursive: true });
+    const ff = findFfmpeg(job.projectRoot);
+
+    item.status = "preparing";
+    item.stageLabel = "解码";
+    item.progress = 2;
+    const sourceWav = path.join(jobDir, "source.wav");
+    const decoded = await runProcess(
+        ff,
+        ["-hide_banner", "-loglevel", "error", "-y", "-i", source, "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", sourceWav],
+        job.projectRoot,
+        FFMPEG_TIMEOUT,
+    );
+    if (job.canceled) throw new Error("任务已取消");
+    if (decoded.code !== 0) throw new Error(`音频解码失败：${tail(decoded.stderr)}`);
+    item.progress = 8;
+
+    let demucsInput = sourceWav;
+    if (item.targetBpm) {
+        item.stageLabel = "测量 BPM";
+        const sourceBpm = await detectBpm(job.projectRoot, item.uploadId);
+        if (job.canceled) throw new Error("任务已取消");
+        const ratio = item.targetBpm / sourceBpm.bpm;
+        if (Math.abs(ratio - 1) > 0.005) {
+            item.stageLabel = "变速";
+            item.progress = 12;
+            const tempoWav = path.join(jobDir, "source-tempo.wav");
+            const tempo = await runProcess(
+                ff,
+                ["-hide_banner", "-loglevel", "error", "-y", "-i", sourceWav, "-filter:a", atempoChain(ratio), "-ar", "44100", "-c:a", "pcm_s16le", tempoWav],
+                job.projectRoot,
+                FFMPEG_TIMEOUT,
+            );
+            if (job.canceled) throw new Error("任务已取消");
+            if (tempo.code !== 0) throw new Error(`BPM 变速失败：${tail(tempo.stderr)}`);
+            demucsInput = tempoWav;
+        }
+        item.progress = 15;
+    }
+
+    item.status = "separating";
+    item.stageLabel = "分离中";
+    item.progress = 15;
+    const demucsOut = path.join(jobDir, "demucs");
+    fs.mkdirSync(demucsOut, { recursive: true });
+    const args = ["-n", "htdemucs", "--shifts", "1", "--overlap", "0.25", "-o", demucsOut];
+    if (item.mode === "vocals" || item.mode === "two-stems") args.unshift("--two-stems=vocals");
+    args.push(demucsInput);
+    const separated = await runProcess(findDemucs(), args, job.projectRoot, 0, (chunk) => {
+        const matches = chunk.match(/(\d{1,3})%/g);
+        if (!matches) return;
+        const last = Number(matches[matches.length - 1].replace("%", ""));
+        if (Number.isFinite(last)) item.progress = Math.max(item.progress, 15 + Math.min(70, last * 0.7));
+    });
+    if (job.canceled) throw new Error("任务已取消");
+    if (separated.code !== 0) throw new Error(`Demucs 分离失败：${tail(separated.stderr || separated.stdout)}`);
+
+    item.status = "encoding";
+    item.stageLabel = "转码";
+    item.progress = 86;
+    const base = path.basename(demucsInput, path.extname(demucsInput));
+    const stemDir = path.join(demucsOut, "htdemucs", base);
+    const outDirAbs = path.join(job.projectRoot, "out", "separate", item.slug);
+    fs.mkdirSync(outDirAbs, { recursive: true });
+
+    const stems = stemsOf(item.mode);
+    const outputs: AudioOutput[] = [];
+    for (let i = 0; i < stems.length; i++) {
+        const def = stems[i];
+        const sourceStem = path.join(stemDir, def.file);
+        if (!fs.existsSync(sourceStem)) throw new Error(`Demucs 未生成 ${def.file}`);
+        const wavName = `${item.slug}-${def.stem}.wav`;
+        const mp3Name = `${item.slug}-${def.stem}.mp3`;
+        const wavAbs = path.join(outDirAbs, wavName);
+        const mp3Abs = path.join(outDirAbs, mp3Name);
+        let wav = "";
+        let mp3 = "";
+        let wavUrl = "";
+        let mp3Url = "";
+        if (item.format === "mp3") {
+            const encoded = await runProcess(
+                ff,
+                ["-hide_banner", "-loglevel", "error", "-y", "-i", sourceStem, "-c:a", "libmp3lame", "-b:a", "320k", mp3Abs],
+                job.projectRoot,
+                FFMPEG_TIMEOUT,
+            );
+            if (job.canceled) throw new Error("任务已取消");
+            if (encoded.code !== 0) throw new Error(`MP3 转码失败：${tail(encoded.stderr)}`);
+            mp3 = relative(job.projectRoot, mp3Abs);
+            mp3Url = fileUrl(job.jobId, mp3Name);
+        } else {
+            fs.copyFileSync(sourceStem, wavAbs);
+            wav = relative(job.projectRoot, wavAbs);
+            wavUrl = fileUrl(job.jobId, wavName);
+        }
+        outputs.push({
+            stem: def.stem,
+            label: def.label,
+            wav,
+            mp3,
+            wavUrl,
+            mp3Url,
+        });
+        item.progress = 86 + Math.round(((i + 1) / stems.length) * 14);
+    }
+
+    item.outputs = outputs;
+    item.outDir = relative(job.projectRoot, outDirAbs);
+    const keep = new Set<string>();
+    for (const out of outputs) {
+        if (out.wav) keep.add(path.basename(out.wav));
+        if (out.mp3) keep.add(path.basename(out.mp3));
+    }
+    for (const name of fs.readdirSync(outDirAbs)) {
+        if ((name.endsWith(".wav") || name.endsWith(".mp3")) && !keep.has(name)) fs.rmSync(path.join(outDirAbs, name), { force: true });
+    }
+    fs.writeFileSync(path.join(outDirAbs, "meta.json"), JSON.stringify({ title: item.name.replace(/\.[^.]+$/, ""), mode: item.mode, createdAt: Date.now() }));
+    item.status = "done";
+    item.stageLabel = "完成";
+    item.progress = 100;
+};
+
+const runBatch = async (job: AudioJobInternal) => {
+    for (const item of job.items) {
+        if (job.canceled) {
+            item.status = "canceled";
+            item.stageLabel = "已取消";
+            continue;
+        }
+        try {
+            await runItem(job, item);
+        } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            if (job.canceled) {
+                item.status = "canceled";
+                item.stageLabel = "已取消";
+            } else {
+                item.status = "error";
+                item.stageLabel = "失败";
+                item.error = /ENOENT/.test(message) ? "未找到 Demucs 可执行文件，请先安装或设置 DEMUCS_PATH" : message;
+            }
+        } finally {
+            fs.rmSync(path.join(job.projectRoot, "work", "jobs", job.jobId, item.slug), { recursive: true, force: true });
+        }
+    }
+
+    fs.rmSync(path.join(job.projectRoot, "work", "jobs", job.jobId), { recursive: true, force: true });
+    if (job.canceled) {
+        job.status = "canceled";
+        job.stageLabel = "已取消";
+    } else if (job.items.some((item) => item.status === "done")) {
+        job.status = "done";
+        job.stageLabel = "完成";
+    } else {
+        job.status = "error";
+        job.stageLabel = "失败";
+    }
+    finished.set(job.jobId, job);
+    if (finished.size > 20) {
+        const oldest = finished.keys().next().value;
+        if (typeof oldest === "string") finished.delete(oldest);
+    }
+};
+
+export const startBatch = (
+    opts: { projectRoot: string; items: SeparateItemInput[] },
+): { ok: true; job: AudioJobSnapshot } | { ok: false; status: number; error: string } => {
+    if (active?.status === "running") return { ok: false, status: 409, error: "已有分离任务在跑，请等它结束或先取消" };
+    const { projectRoot, items } = opts;
+    if (!items.length) return { ok: false, status: 400, error: "没有可分离的文件" };
+    if (items.length > MAX_ITEMS) return { ok: false, status: 400, error: `单次最多分离 ${MAX_ITEMS} 个文件` };
+
+    const used = new Set<string>();
+    const jobItems: AudioJobItem[] = items.map((input) => {
+        const meta = readUploadMeta(projectRoot, input.uploadId);
+        const baseSlug = slugify(meta?.name ?? `song-${input.uploadId}`, `song-${input.uploadId.slice(0, 6)}`);
+        let slug = baseSlug;
+        let index = 2;
+        while (used.has(slug)) {
+            slug = `${baseSlug}-${index}`;
+            index += 1;
+        }
+        used.add(slug);
+        return {
+            uploadId: input.uploadId,
+            name: meta?.name ?? input.uploadId,
+            slug,
+            mode: input.mode,
+            format: input.format === "mp3" ? "mp3" : "wav",
+            targetBpm: input.targetBpm,
+            status: "pending",
+            stageLabel: "排队中",
+            progress: 0,
+            error: null,
+            outDir: null,
+            outputs: [],
+        };
+    });
+
+    const job: AudioJobInternal = {
+        jobId: `${Date.now().toString(36)}${randomBytes(3).toString("hex")}`,
+        status: "running",
+        stageLabel: "准备中",
+        progress: 0,
+        items: jobItems,
+        projectRoot,
+        canceled: false,
+    };
+    active = job;
+    void runBatch(job);
+    return { ok: true, job: snapshot(job) };
+};
+
+export const getJob = (jobId: string): AudioJobSnapshot | null => {
+    if (active?.jobId === jobId) return snapshot(active);
+    const old = finished.get(jobId);
+    return old ? snapshot(old) : null;
+};
+
+export const getFileForJob = (jobId: string, name: string): { abs: string; contentType: string } | null => {
+    const job = active?.jobId === jobId ? active : finished.get(jobId);
+    if (!job) return null;
+    const safe = path.basename(name);
+    for (const item of job.items) {
+        for (const out of item.outputs) {
+            for (const rel of [out.wav, out.mp3]) {
+                if (path.basename(rel) !== safe) continue;
+                const abs = path.join(job.projectRoot, rel);
+                if (!fs.existsSync(abs)) return null;
+                return { abs, contentType: path.extname(abs).toLowerCase() === ".mp3" ? "audio/mpeg" : "audio/wav" };
+            }
+        }
+    }
+    return null;
+};
+
+export const cancelBatch = (): boolean => {
+    if (!active || active.status !== "running") return false;
+    active.canceled = true;
+    active.stageLabel = "取消中";
+    killProcessTree(child);
+    return true;
+};
+
+export const killActive = () => {
+    if (active?.status === "running") {
+        active.canceled = true;
+        killProcessTree(child);
+    }
+};
+
+export const cleanupWork = (projectRoot: string) => {
+    fs.rmSync(path.join(projectRoot, "work", "jobs"), { recursive: true, force: true });
+    const root = uploadRoot(projectRoot);
+    if (!fs.existsSync(root)) return;
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const name of fs.readdirSync(root)) {
+        const dir = path.join(root, name);
+        try {
+            const stat = fs.statSync(dir);
+            if (stat.isDirectory() && stat.mtimeMs < cutoff) fs.rmSync(dir, { recursive: true, force: true });
+        } catch {
+            // 单个目录清理失败不影响启动
+        }
+    }
+};
