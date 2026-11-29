@@ -67,6 +67,8 @@ export type HistoryItem = {
     title: string;
     mode: SeparateMode;
     updatedAt: number;
+    bpm?: number;
+    targetBpm?: number;
     outDir: string;
     outputs: HistoryOutput[];
 };
@@ -265,7 +267,7 @@ const HISTORY_STEMS = [
     { stem: "other", label: "其他" },
 ];
 
-type HistoryMeta = { title: string; mode: SeparateMode; createdAt: number };
+type HistoryMeta = { title: string; mode: SeparateMode; createdAt: number; bpm?: number; targetBpm?: number };
 
 const readHistoryMeta = (file: string): HistoryMeta | null => {
     try {
@@ -273,7 +275,9 @@ const readHistoryMeta = (file: string): HistoryMeta | null => {
         if (typeof raw.title !== "string" || !raw.title.trim()) return null;
         if (typeof raw.createdAt !== "number" || !Number.isFinite(raw.createdAt)) return null;
         if (raw.mode !== "vocals" && raw.mode !== "two-stems" && raw.mode !== "four-stems") return null;
-        return { title: raw.title, mode: raw.mode, createdAt: raw.createdAt };
+        const bpm = typeof raw.bpm === "number" && Number.isFinite(raw.bpm) && raw.bpm > 0 ? raw.bpm : undefined;
+        const targetBpm = typeof raw.targetBpm === "number" && Number.isFinite(raw.targetBpm) && raw.targetBpm > 0 ? raw.targetBpm : undefined;
+        return { title: raw.title, mode: raw.mode, createdAt: raw.createdAt, bpm, targetBpm };
     } catch {
         return null;
     }
@@ -304,7 +308,16 @@ export const listHistory = (projectRoot: string): HistoryItem[] => {
             ];
         });
         if (!outputs.length) continue;
-        items.push({ slug, title: meta.title, mode: meta.mode, updatedAt: meta.createdAt, outDir: relative(projectRoot, dir), outputs });
+        items.push({
+            slug,
+            title: meta.title,
+            mode: meta.mode,
+            updatedAt: meta.createdAt,
+            bpm: meta.bpm,
+            targetBpm: meta.targetBpm,
+            outDir: relative(projectRoot, dir),
+            outputs,
+        });
     }
     return items.sort((a, b) => b.updatedAt - a.updatedAt);
 };
@@ -319,6 +332,28 @@ export const resolveHistoryFile = (projectRoot: string, slug: string, name: stri
     return { abs, contentType: ext === ".mp3" ? "audio/mpeg" : "audio/wav" };
 };
 
+export const resolveHistoryDir = (projectRoot: string, slug: string): string | null => {
+    if (!/^[A-Za-z0-9._-]+$/.test(slug) || slug.includes("..")) return null;
+    const abs = path.join(historyRoot(projectRoot), slug);
+    try {
+        if (!fs.statSync(abs).isDirectory()) return null;
+        if (!fs.existsSync(path.join(abs, "meta.json"))) return null;
+        return abs;
+    } catch {
+        return null;
+    }
+};
+
+const analyzeBpmFile = async (projectRoot: string, file: string): Promise<number> => {
+    const script = path.join(projectRoot, "scripts", "analyze-beat.mjs");
+    if (!fs.existsSync(script)) throw new Error("找不到 BPM 分析脚本 scripts/analyze-beat.mjs");
+    const result = await runProcess(process.execPath, [script, file], projectRoot, BPM_TIMEOUT);
+    if (result.code !== 0) throw new Error(`BPM 分析失败：${tail(result.stderr || result.stdout)}`);
+    const bpm = Number(/BPM\s+([\d.]+)/.exec(result.stdout)?.[1]);
+    if (!Number.isFinite(bpm) || bpm <= 0) throw new Error("BPM 分析结果无法解析");
+    return bpm;
+};
+
 export const detectBpm = async (projectRoot: string, uploadId: string): Promise<BpmResult> => {
     const cached = bpmCache.get(uploadId);
     if (cached) return cached;
@@ -326,15 +361,45 @@ export const detectBpm = async (projectRoot: string, uploadId: string): Promise<
     if (!meta) throw new Error("上传记录不存在，请重新上传");
     const source = path.join(uploadDir(projectRoot, uploadId), meta.storedName);
     if (!fs.existsSync(source)) throw new Error("上传文件已被清理，请重新上传");
-    const script = path.join(projectRoot, "scripts", "analyze-beat.mjs");
-    if (!fs.existsSync(script)) throw new Error("找不到 BPM 分析脚本 scripts/analyze-beat.mjs");
-    const result = await runProcess(process.execPath, [script, source], projectRoot, BPM_TIMEOUT);
-    if (result.code !== 0) throw new Error(`BPM 分析失败：${tail(result.stderr || result.stdout)}`);
-    const bpm = Number(/BPM\s+([\d.]+)/.exec(result.stdout)?.[1]);
-    if (!Number.isFinite(bpm) || bpm <= 0) throw new Error("BPM 分析结果无法解析");
-    const parsed: BpmResult = { bpm };
+    const parsed: BpmResult = { bpm: await analyzeBpmFile(projectRoot, source) };
     bpmCache.set(uploadId, parsed);
     return parsed;
+};
+
+const historyBpmSource = (dir: string, slug: string): string | null => {
+    for (const stem of ["instrumental", "drums", "vocals", "bass", "other"]) {
+        for (const ext of [".wav", ".mp3"]) {
+            const file = path.join(dir, `${slug}-${stem}${ext}`);
+            if (fs.existsSync(file)) return file;
+        }
+    }
+    return null;
+};
+
+export const backfillHistoryBpm = async (projectRoot: string): Promise<number> => {
+    const root = historyRoot(projectRoot);
+    if (!fs.existsSync(root)) return 0;
+    let updated = 0;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const slug = entry.name;
+        const dir = path.join(root, slug);
+        const metaFile = path.join(dir, "meta.json");
+        const meta = readHistoryMeta(metaFile);
+        if (!meta || meta.bpm) continue;
+        const audio = historyBpmSource(dir, slug);
+        if (!audio) continue;
+        try {
+            const bpm = await analyzeBpmFile(projectRoot, audio);
+            const raw = JSON.parse(fs.readFileSync(metaFile, "utf8")) as Record<string, unknown>;
+            raw.bpm = bpm;
+            fs.writeFileSync(metaFile, JSON.stringify(raw));
+            updated++;
+        } catch {
+            // 单条失败不影响其他历史记录
+        }
+    }
+    return updated;
 };
 
 const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
@@ -362,11 +427,18 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
     item.progress = 8;
 
     let demucsInput = sourceWav;
-    if (item.targetBpm) {
-        item.stageLabel = "测量 BPM";
-        const sourceBpm = await detectBpm(job.projectRoot, item.uploadId);
-        if (job.canceled) throw new Error("任务已取消");
-        const ratio = item.targetBpm / sourceBpm.bpm;
+    item.stageLabel = "测量 BPM";
+    item.progress = 10;
+    let sourceBpm: number | undefined;
+    try {
+        sourceBpm = (await detectBpm(job.projectRoot, item.uploadId)).bpm;
+    } catch (err) {
+        if (item.targetBpm) throw err;
+    }
+    if (job.canceled) throw new Error("任务已取消");
+    let targetBpmApplied: number | undefined;
+    if (item.targetBpm && sourceBpm) {
+        const ratio = item.targetBpm / sourceBpm;
         if (Math.abs(ratio - 1) > 0.005) {
             item.stageLabel = "变速";
             item.progress = 12;
@@ -380,6 +452,7 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
             if (job.canceled) throw new Error("任务已取消");
             if (tempo.code !== 0) throw new Error(`BPM 变速失败：${tail(tempo.stderr)}`);
             demucsInput = tempoWav;
+            targetBpmApplied = item.targetBpm;
         }
         item.progress = 15;
     }
@@ -460,7 +533,16 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
     for (const name of fs.readdirSync(outDirAbs)) {
         if ((name.endsWith(".wav") || name.endsWith(".mp3")) && !keep.has(name)) fs.rmSync(path.join(outDirAbs, name), { force: true });
     }
-    fs.writeFileSync(path.join(outDirAbs, "meta.json"), JSON.stringify({ title: item.name.replace(/\.[^.]+$/, ""), mode: item.mode, createdAt: Date.now() }));
+    fs.writeFileSync(
+        path.join(outDirAbs, "meta.json"),
+        JSON.stringify({
+            title: item.name.replace(/\.[^.]+$/, ""),
+            mode: item.mode,
+            bpm: sourceBpm,
+            targetBpm: targetBpmApplied,
+            createdAt: Date.now(),
+        }),
+    );
     item.status = "done";
     item.stageLabel = "完成";
     item.progress = 100;

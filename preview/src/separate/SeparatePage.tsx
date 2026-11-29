@@ -23,12 +23,15 @@ const formatTime = (ts: number) => {
 
 const modeLabel = (mode: SeparateMode) => MODE_OPTIONS.find((option) => option.value === mode)?.label ?? mode;
 
+const formatBpm = (value: number) => String(Math.round(value * 100) / 100);
+
 export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     const sep = useSeparation();
     const inputRef = useRef<HTMLInputElement | null>(null);
     const [dragging, setDragging] = useState(false);
     const [copyingKey, setCopyingKey] = useState<string | null>(null);
-    const [copyTip, setCopyTip] = useState<{ ok: boolean; text: string } | null>(null);
+    const [openingKey, setOpeningKey] = useState<string | null>(null);
+    const [actionTip, setActionTip] = useState<{ ok: boolean; text: string } | null>(null);
     const running = sep.job?.status === "running";
     const locked = running || sep.uploading > 0;
     const keyword = sep.historyQuery.trim().toLowerCase();
@@ -38,7 +41,7 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         const key = `${slug}-${stem}`;
         const name = `${key}.${preferWav ? "wav" : "mp3"}`;
         setCopyingKey(key);
-        setCopyTip(null);
+        setActionTip(null);
         try {
             const res = await fetch("/api/audio/history/copy", {
                 method: "POST",
@@ -47,11 +50,30 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             });
             const data = (await res.json()) as { error?: string };
             if (!res.ok) throw new Error(data.error ?? `复制失败 ${res.status}`);
-            setCopyTip({ ok: true, text: `已复制 ${name}，去微信聊天框按 Ctrl+V 粘贴即可` });
+            setActionTip({ ok: true, text: `已复制 ${name}，去微信聊天框按 Ctrl+V 粘贴即可` });
         } catch (err) {
-            setCopyTip({ ok: false, text: err instanceof Error ? err.message : String(err) });
+            setActionTip({ ok: false, text: err instanceof Error ? err.message : String(err) });
         } finally {
             setCopyingKey(null);
+        }
+    };
+
+    const openHistoryDir = async (slug: string) => {
+        setOpeningKey(slug);
+        setActionTip(null);
+        try {
+            const res = await fetch("/api/audio/history/open", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ slug }),
+            });
+            const data = (await res.json()) as { error?: string };
+            if (!res.ok) throw new Error(data.error ?? `打开目录失败 ${res.status}`);
+            setActionTip({ ok: true, text: "已在资源管理器打开成品目录" });
+        } catch (err) {
+            setActionTip({ ok: false, text: err instanceof Error ? err.message : String(err) });
+        } finally {
+            setOpeningKey(null);
         }
     };
 
@@ -235,7 +257,9 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 <div className="sep-history-head">
                     <div className="sep-history-title">
                         <h2>历史分离</h2>
-                        <span>{sep.history.length} 条</span>
+                        <span>
+                            {sep.history.length} 条{sep.historyBpmLoading ? " · 正在补算 BPM…" : ""}
+                        </span>
                     </div>
                     <input
                         className="sep-search"
@@ -247,7 +271,7 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 </div>
 
                 {sep.historyError ? <div className="sep-error">{sep.historyError}</div> : null}
-                {copyTip ? <div className={`sep-copy-tip ${copyTip.ok ? "" : "error"}`}>{copyTip.text}</div> : null}
+                {actionTip ? <div className={`sep-copy-tip ${actionTip.ok ? "" : "error"}`}>{actionTip.text}</div> : null}
 
                 {sep.historyLoading && sep.history.length === 0 ? (
                     <div className="sep-history-empty">加载中…</div>
@@ -261,7 +285,8 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                     {item.title}
                                 </span>
                                 <span className="sep-item-stage">
-                                    {modeLabel(item.mode)} · {formatTime(item.updatedAt)}
+                                    {modeLabel(item.mode)} · BPM {item.bpm ? formatBpm(item.bpm) : "—"}
+                                    {item.targetBpm ? ` → ${formatBpm(item.targetBpm)}` : ""} · {formatTime(item.updatedAt)}
                                 </span>
                             </div>
                             <div className="sep-outputs">
@@ -294,7 +319,16 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                     </div>
                                 ))}
                                 <div className="sep-outdir">
-                                    成品目录：<code>{item.outDir}</code>
+                                    <span>
+                                        成品目录：<code>{item.outDir}</code>
+                                    </span>
+                                    <button
+                                        className="sep-open"
+                                        disabled={openingKey !== null}
+                                        onClick={() => void openHistoryDir(item.slug)}
+                                    >
+                                        {openingKey === item.slug ? "打开中…" : "打开目录"}
+                                    </button>
                                 </div>
                             </div>
                         </div>

@@ -60,6 +60,8 @@ export type HistoryItem = {
     title: string;
     mode: SeparateMode;
     updatedAt: number;
+    bpm?: number;
+    targetBpm?: number;
     outDir: string;
     outputs: HistoryOutput[];
 };
@@ -90,7 +92,9 @@ export const useSeparation = () => {
     const [historyLoading, setHistoryLoading] = useState(true);
     const [historyError, setHistoryError] = useState<string | null>(null);
     const [historyQuery, setHistoryQuery] = useState("");
+    const [historyBpmLoading, setHistoryBpmLoading] = useState(false);
     const timer = useRef(0);
+    const bpmBackfilled = useRef(false);
 
     const stopPolling = useCallback(() => {
         window.clearTimeout(timer.current);
@@ -104,7 +108,19 @@ export const useSeparation = () => {
             const res = await fetch("/api/audio/history", { cache: "no-store" });
             const data = (await res.json()) as { items?: HistoryItem[]; error?: string };
             if (!res.ok) throw new Error(data.error ?? `历史记录加载失败 ${res.status}`);
-            setHistory(Array.isArray(data.items) ? data.items : []);
+            const items = Array.isArray(data.items) ? data.items : [];
+            setHistory(items);
+            if (!bpmBackfilled.current && items.some((item) => !item.bpm)) {
+                bpmBackfilled.current = true;
+                setHistoryBpmLoading(true);
+                try {
+                    const fillRes = await fetch("/api/audio/history/backfill-bpm", { method: "POST" });
+                    const fillData = (await fillRes.json()) as { items?: HistoryItem[]; error?: string };
+                    if (fillRes.ok && Array.isArray(fillData.items)) setHistory(fillData.items);
+                } finally {
+                    setHistoryBpmLoading(false);
+                }
+            }
         } catch (err) {
             setHistoryError(err instanceof Error ? err.message : String(err));
         } finally {
@@ -289,6 +305,7 @@ export const useSeparation = () => {
         history,
         historyLoading,
         historyError,
+        historyBpmLoading,
         historyQuery,
         setHistoryQuery,
         refreshHistory,

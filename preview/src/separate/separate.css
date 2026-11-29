@@ -356,9 +356,34 @@
 
 .sep-outdir {
     grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
     font-family: "Cascadia Code", Consolas, monospace;
     font-size: 11px;
     color: #7c8798;
+}
+
+.sep-open {
+    padding: 3px 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--sub);
+    font-family: inherit;
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.sep-open:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent-2);
+}
+
+.sep-open:disabled {
+    opacity: 0.6;
+    cursor: default;
 }
 
 .sep-outdir code {

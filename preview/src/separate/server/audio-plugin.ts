@@ -9,12 +9,14 @@ import {
     clearBpmCache,
     createUploadId,
     detectBpm,
+    backfillHistoryBpm,
     getFileForJob,
     getJob,
     isValidUploadId,
     killActive,
     listHistory,
     readUploadMeta,
+    resolveHistoryDir,
     resolveHistoryFile,
     startBatch,
     uploadDir,
@@ -125,7 +127,17 @@ const copyFileToClipboard = (file: string) =>
             return;
         }
         const literal = file.replace(/'/g, "''");
-        const proc = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Sta", "-Command", `Set-Clipboard -LiteralPath '${literal}'`], { windowsHide: true });
+        const script = [
+            "$ErrorActionPreference = 'Stop'",
+            "Add-Type -AssemblyName System.Windows.Forms",
+            "$data = New-Object System.Windows.Forms.DataObject",
+            `[string[]]$files = @('${literal}')`,
+            "$data.SetData([System.Windows.Forms.DataFormats]::FileDrop, $files)",
+            "$data.SetData('Preferred DropEffect', [byte[]](5, 0, 0, 0))",
+            "[System.Windows.Forms.Clipboard]::SetDataObject($data, $true)",
+        ].join("\n");
+        const encoded = Buffer.from(script, "utf16le").toString("base64");
+        const proc = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Sta", "-EncodedCommand", encoded], { windowsHide: true });
         let stderr = "";
         proc.stderr?.on("data", (chunk: Buffer) => {
             stderr += chunk.toString("utf8");
@@ -295,6 +307,32 @@ export const audioPlugin = ({ projectRoot }: { projectRoot: string }): Plugin =>
 
                 if (url.pathname === "/api/audio/history" && req.method === "GET") {
                     return json(res, 200, { items: listHistory(projectRoot) });
+                }
+
+                if (url.pathname === "/api/audio/history/backfill-bpm" && req.method === "POST") {
+                    const updated = await backfillHistoryBpm(projectRoot);
+                    return json(res, 200, { updated, items: listHistory(projectRoot) });
+                }
+
+                if (url.pathname === "/api/audio/history/open" && req.method === "POST") {
+                    if (process.platform !== "win32") return json(res, 400, { error: "仅支持在 Windows 上打开目录" });
+                    const body = await readJson(req);
+                    const slug = typeof body.slug === "string" ? body.slug : "";
+                    const dir = resolveHistoryDir(projectRoot, slug);
+                    if (!dir) return json(res, 404, { error: "历史成品目录不存在" });
+                    try {
+                        await new Promise<void>((resolve, reject) => {
+                            const proc = spawn("explorer.exe", [dir], { detached: true, stdio: "ignore" });
+                            proc.once("spawn", () => {
+                                proc.unref();
+                                resolve();
+                            });
+                            proc.once("error", reject);
+                        });
+                    } catch (err) {
+                        return json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+                    }
+                    return json(res, 200, { ok: true });
                 }
 
                 if (url.pathname === "/api/audio/history/copy" && req.method === "POST") {
