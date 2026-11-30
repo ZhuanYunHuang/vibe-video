@@ -12,6 +12,7 @@ export type SeparateItemInput = {
     mode: SeparateMode;
     format?: OutputFormat;
     targetBpm?: number;
+    sourceBpm?: number;
 };
 
 export type AudioOutput = {
@@ -30,6 +31,9 @@ export type AudioJobItem = {
     mode: SeparateMode;
     format: OutputFormat;
     targetBpm?: number;
+    sourceBpm?: number;
+    bpm: number | null;
+    outputBpm?: number;
     status: "pending" | "preparing" | "separating" | "encoding" | "done" | "error" | "canceled";
     stageLabel: string;
     progress: number;
@@ -53,6 +57,7 @@ export type UploadMeta = {
 
 export type BpmResult = {
     bpm: number;
+    candidates: number[];
 };
 
 export type HistoryOutput = {
@@ -64,11 +69,13 @@ export type HistoryOutput = {
 
 export type HistoryItem = {
     slug: string;
+    variant: string;
     title: string;
     mode: SeparateMode;
     updatedAt: number;
     bpm?: number;
     targetBpm?: number;
+    outputBpm?: number;
     outDir: string;
     outputs: HistoryOutput[];
 };
@@ -257,7 +264,21 @@ const fileUrl = (jobId: string, name: string) => `/api/audio/file?jobId=${encode
 
 const historyRoot = (projectRoot: string) => path.join(projectRoot, "out", "separate");
 
-const historyFileUrl = (slug: string, name: string) => `/api/audio/history/file?slug=${encodeURIComponent(slug)}&name=${encodeURIComponent(name)}`;
+const historyFileUrl = (slug: string, variant: string, name: string) =>
+    `/api/audio/history/file?slug=${encodeURIComponent(slug)}&variant=${encodeURIComponent(variant)}&name=${encodeURIComponent(name)}`;
+
+const bpmVariantKey = (bpm?: number | null) =>
+    bpm && Number.isFinite(bpm) && bpm > 0 ? `bpm-${Number(bpm.toFixed(2))}` : "bpm-unknown";
+
+const variantPattern = /^bpm-[A-Za-z0-9._-]+$/;
+
+const resolveVariantDir = (projectRoot: string, slug: string, variant: string): string | null => {
+    if (!/^[A-Za-z0-9._-]+$/.test(slug) || slug.includes("..")) return null;
+    const songDir = path.join(historyRoot(projectRoot), slug);
+    if (variant === "root") return songDir;
+    if (!variantPattern.test(variant) || path.basename(variant) !== variant) return null;
+    return path.join(songDir, variant);
+};
 
 const HISTORY_STEMS = [
     { stem: "vocals", label: "人声" },
@@ -267,7 +288,15 @@ const HISTORY_STEMS = [
     { stem: "other", label: "其他" },
 ];
 
-type HistoryMeta = { title: string; mode: SeparateMode; createdAt: number; bpm?: number; targetBpm?: number };
+type HistoryMeta = {
+    title: string;
+    mode: SeparateMode;
+    createdAt: number;
+    updatedAt?: number;
+    bpm?: number;
+    targetBpm?: number;
+    outputBpm?: number;
+};
 
 const readHistoryMeta = (file: string): HistoryMeta | null => {
     try {
@@ -277,10 +306,22 @@ const readHistoryMeta = (file: string): HistoryMeta | null => {
         if (raw.mode !== "vocals" && raw.mode !== "two-stems" && raw.mode !== "four-stems") return null;
         const bpm = typeof raw.bpm === "number" && Number.isFinite(raw.bpm) && raw.bpm > 0 ? raw.bpm : undefined;
         const targetBpm = typeof raw.targetBpm === "number" && Number.isFinite(raw.targetBpm) && raw.targetBpm > 0 ? raw.targetBpm : undefined;
-        return { title: raw.title, mode: raw.mode, createdAt: raw.createdAt, bpm, targetBpm };
+        const outputBpm =
+            typeof raw.outputBpm === "number" && Number.isFinite(raw.outputBpm) && raw.outputBpm > 0
+                ? raw.outputBpm
+                : targetBpm ?? bpm;
+        const updatedAt =
+            typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : raw.createdAt;
+        return { title: raw.title, mode: raw.mode, createdAt: raw.createdAt, updatedAt, bpm, targetBpm, outputBpm };
     } catch {
         return null;
     }
+};
+
+const deriveMode = (stems: string[]): SeparateMode => {
+    if (stems.includes("instrumental")) return "two-stems";
+    if (["drums", "bass", "other"].filter((stem) => stems.includes(stem)).length >= 2) return "four-stems";
+    return "vocals";
 };
 
 export const listHistory = (projectRoot: string): HistoryItem[] => {
@@ -290,52 +331,74 @@ export const listHistory = (projectRoot: string): HistoryItem[] => {
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         const slug = entry.name;
-        const dir = path.join(root, slug);
-        const meta = readHistoryMeta(path.join(dir, "meta.json"));
-        if (!meta) continue;
-        const names = new Set(fs.readdirSync(dir));
-        const outputs = HISTORY_STEMS.flatMap(({ stem, label }) => {
-            const wavName = `${slug}-${stem}.wav`;
-            const mp3Name = `${slug}-${stem}.mp3`;
-            if (!names.has(wavName) && !names.has(mp3Name)) return [];
-            return [
-                {
-                    stem,
-                    label,
-                    wavUrl: names.has(wavName) ? historyFileUrl(slug, wavName) : "",
-                    mp3Url: names.has(mp3Name) ? historyFileUrl(slug, mp3Name) : "",
-                },
-            ];
-        });
-        if (!outputs.length) continue;
-        items.push({
-            slug,
-            title: meta.title,
-            mode: meta.mode,
-            updatedAt: meta.createdAt,
-            bpm: meta.bpm,
-            targetBpm: meta.targetBpm,
-            outDir: relative(projectRoot, dir),
-            outputs,
-        });
+        const songDir = path.join(root, slug);
+        const dirs: { variant: string; dir: string }[] = [];
+        if (fs.existsSync(path.join(songDir, "meta.json"))) dirs.push({ variant: "root", dir: songDir });
+        for (const child of fs.readdirSync(songDir, { withFileTypes: true })) {
+            if (child.isDirectory() && variantPattern.test(child.name) && !child.name.includes("..")) {
+                dirs.push({ variant: child.name, dir: path.join(songDir, child.name) });
+            }
+        }
+        for (const { variant, dir } of dirs) {
+            const meta = readHistoryMeta(path.join(dir, "meta.json"));
+            if (!meta) continue;
+            const names = new Set(fs.readdirSync(dir));
+            const outputs = HISTORY_STEMS.flatMap(({ stem, label }) => {
+                const wavName = `${slug}-${stem}.wav`;
+                const mp3Name = `${slug}-${stem}.mp3`;
+                if (!names.has(wavName) && !names.has(mp3Name)) return [];
+                return [
+                    {
+                        stem,
+                        label,
+                        wavUrl: names.has(wavName) ? historyFileUrl(slug, variant, wavName) : "",
+                        mp3Url: names.has(mp3Name) ? historyFileUrl(slug, variant, mp3Name) : "",
+                    },
+                ];
+            });
+            if (!outputs.length) continue;
+            items.push({
+                slug,
+                variant,
+                title: meta.title,
+                mode: deriveMode(outputs.map((out) => out.stem)),
+                updatedAt: meta.updatedAt ?? meta.createdAt,
+                bpm: meta.bpm,
+                targetBpm: meta.targetBpm,
+                outputBpm: meta.outputBpm,
+                outDir: relative(projectRoot, dir),
+                outputs,
+            });
+        }
     }
     return items.sort((a, b) => b.updatedAt - a.updatedAt);
 };
 
-export const resolveHistoryFile = (projectRoot: string, slug: string, name: string): { abs: string; contentType: string; title: string } | null => {
-    if (!/^[A-Za-z0-9._-]+$/.test(slug) || slug.includes("..")) return null;
+export const resolveHistoryFile = (
+    projectRoot: string,
+    slug: string,
+    variant: string,
+    name: string,
+): { abs: string; contentType: string; title: string; outputBpm?: number } | null => {
     if (path.basename(name) !== name || !name.startsWith(`${slug}-`)) return null;
     const ext = path.extname(name).toLowerCase();
     if (ext !== ".wav" && ext !== ".mp3") return null;
-    const abs = path.join(historyRoot(projectRoot), slug, name);
+    const dir = resolveVariantDir(projectRoot, slug, variant);
+    if (!dir) return null;
+    const abs = path.join(dir, name);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return null;
-    const meta = readHistoryMeta(path.join(historyRoot(projectRoot), slug, "meta.json"));
-    return { abs, contentType: ext === ".mp3" ? "audio/mpeg" : "audio/wav", title: meta?.title.trim() || slug };
+    const meta = readHistoryMeta(path.join(dir, "meta.json"));
+    return {
+        abs,
+        contentType: ext === ".mp3" ? "audio/mpeg" : "audio/wav",
+        title: meta?.title.trim() || slug,
+        outputBpm: meta?.outputBpm,
+    };
 };
 
-export const resolveHistoryDir = (projectRoot: string, slug: string): string | null => {
-    if (!/^[A-Za-z0-9._-]+$/.test(slug) || slug.includes("..")) return null;
-    const abs = path.join(historyRoot(projectRoot), slug);
+export const resolveHistoryDir = (projectRoot: string, slug: string, variant: string): string | null => {
+    const abs = resolveVariantDir(projectRoot, slug, variant);
+    if (!abs) return null;
     try {
         if (!fs.statSync(abs).isDirectory()) return null;
         if (!fs.existsSync(path.join(abs, "meta.json"))) return null;
@@ -345,14 +408,17 @@ export const resolveHistoryDir = (projectRoot: string, slug: string): string | n
     }
 };
 
-const analyzeBpmFile = async (projectRoot: string, file: string): Promise<number> => {
+const analyzeBpmFile = async (projectRoot: string, file: string): Promise<BpmResult> => {
     const script = path.join(projectRoot, "scripts", "analyze-beat.mjs");
     if (!fs.existsSync(script)) throw new Error("找不到 BPM 分析脚本 scripts/analyze-beat.mjs");
     const result = await runProcess(process.execPath, [script, file], projectRoot, BPM_TIMEOUT);
     if (result.code !== 0) throw new Error(`BPM 分析失败：${tail(result.stderr || result.stdout)}`);
     const bpm = Number(/BPM\s+([\d.]+)/.exec(result.stdout)?.[1]);
     if (!Number.isFinite(bpm) || bpm <= 0) throw new Error("BPM 分析结果无法解析");
-    return bpm;
+    const candidates = Array.from(result.stdout.matchAll(/^\s*([\d.]+)\s+BPM\s+首拍/gm), (match) => Number(match[1]))
+        .filter((value) => Number.isFinite(value) && value > 0)
+        .slice(0, 5);
+    return { bpm, candidates };
 };
 
 export const detectBpm = async (projectRoot: string, uploadId: string): Promise<BpmResult> => {
@@ -362,7 +428,7 @@ export const detectBpm = async (projectRoot: string, uploadId: string): Promise<
     if (!meta) throw new Error("上传记录不存在，请重新上传");
     const source = path.join(uploadDir(projectRoot, uploadId), meta.storedName);
     if (!fs.existsSync(source)) throw new Error("上传文件已被清理，请重新上传");
-    const parsed: BpmResult = { bpm: await analyzeBpmFile(projectRoot, source) };
+    const parsed = await analyzeBpmFile(projectRoot, source);
     bpmCache.set(uploadId, parsed);
     return parsed;
 };
@@ -384,20 +450,30 @@ export const backfillHistoryBpm = async (projectRoot: string): Promise<number> =
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         const slug = entry.name;
-        const dir = path.join(root, slug);
-        const metaFile = path.join(dir, "meta.json");
-        const meta = readHistoryMeta(metaFile);
-        if (!meta || meta.bpm) continue;
-        const audio = historyBpmSource(dir, slug);
-        if (!audio) continue;
-        try {
-            const bpm = await analyzeBpmFile(projectRoot, audio);
-            const raw = JSON.parse(fs.readFileSync(metaFile, "utf8")) as Record<string, unknown>;
-            raw.bpm = bpm;
-            fs.writeFileSync(metaFile, JSON.stringify(raw));
-            updated++;
-        } catch {
-            // 单条失败不影响其他历史记录
+        const songDir = path.join(root, slug);
+        const dirs: string[] = [];
+        if (fs.existsSync(path.join(songDir, "meta.json"))) dirs.push(songDir);
+        for (const child of fs.readdirSync(songDir, { withFileTypes: true })) {
+            if (child.isDirectory() && variantPattern.test(child.name) && !child.name.includes("..")) {
+                dirs.push(path.join(songDir, child.name));
+            }
+        }
+        for (const dir of dirs) {
+            const metaFile = path.join(dir, "meta.json");
+            const meta = readHistoryMeta(metaFile);
+            if (!meta || meta.bpm) continue;
+            const audio = historyBpmSource(dir, slug);
+            if (!audio) continue;
+            try {
+                const bpm = (await analyzeBpmFile(projectRoot, audio)).bpm;
+                const raw = JSON.parse(fs.readFileSync(metaFile, "utf8")) as Record<string, unknown>;
+                raw.bpm = bpm;
+                if (typeof raw.outputBpm !== "number") raw.outputBpm = meta.targetBpm ?? bpm;
+                fs.writeFileSync(metaFile, JSON.stringify(raw));
+                updated++;
+            } catch {
+                // 单条失败不影响其他历史记录
+            }
         }
     }
     return updated;
@@ -430,12 +506,15 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
     let demucsInput = sourceWav;
     item.stageLabel = "测量 BPM";
     item.progress = 10;
-    let sourceBpm: number | undefined;
-    try {
-        sourceBpm = (await detectBpm(job.projectRoot, item.uploadId)).bpm;
-    } catch (err) {
-        if (item.targetBpm) throw err;
+    let sourceBpm = item.sourceBpm;
+    if (!sourceBpm) {
+        try {
+            sourceBpm = (await detectBpm(job.projectRoot, item.uploadId)).bpm;
+        } catch (err) {
+            if (item.targetBpm) throw err;
+        }
     }
+    item.bpm = sourceBpm ?? null;
     if (job.canceled) throw new Error("任务已取消");
     let targetBpmApplied: number | undefined;
     if (item.targetBpm && sourceBpm) {
@@ -453,8 +532,9 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
             if (job.canceled) throw new Error("任务已取消");
             if (tempo.code !== 0) throw new Error(`BPM 变速失败：${tail(tempo.stderr)}`);
             demucsInput = tempoWav;
-            targetBpmApplied = item.targetBpm;
         }
+        // 差值极小（<0.5%）时不重复转码，但成品仍按用户输入的目标 BPM 记录
+        targetBpmApplied = item.targetBpm;
         item.progress = 15;
     }
 
@@ -480,7 +560,10 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
     item.progress = 86;
     const base = path.basename(demucsInput, path.extname(demucsInput));
     const stemDir = path.join(demucsOut, "htdemucs", base);
-    const outDirAbs = path.join(job.projectRoot, "out", "separate", item.slug);
+    const outputBpm = targetBpmApplied ?? sourceBpm;
+    item.outputBpm = outputBpm;
+    const variant = bpmVariantKey(outputBpm);
+    const outDirAbs = path.join(job.projectRoot, "out", "separate", item.slug, variant);
     fs.mkdirSync(outDirAbs, { recursive: true });
 
     const stems = stemsOf(item.mode);
@@ -526,22 +609,18 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
 
     item.outputs = outputs;
     item.outDir = relative(job.projectRoot, outDirAbs);
-    const keep = new Set<string>();
-    for (const out of outputs) {
-        if (out.wav) keep.add(path.basename(out.wav));
-        if (out.mp3) keep.add(path.basename(out.mp3));
-    }
-    for (const name of fs.readdirSync(outDirAbs)) {
-        if ((name.endsWith(".wav") || name.endsWith(".mp3")) && !keep.has(name)) fs.rmSync(path.join(outDirAbs, name), { force: true });
-    }
+    const metaFile = path.join(outDirAbs, "meta.json");
+    const existing = readHistoryMeta(metaFile);
     fs.writeFileSync(
-        path.join(outDirAbs, "meta.json"),
+        metaFile,
         JSON.stringify({
             title: item.name.replace(/\.[^.]+$/, ""),
             mode: item.mode,
             bpm: sourceBpm,
             targetBpm: targetBpmApplied,
-            createdAt: Date.now(),
+            outputBpm,
+            createdAt: existing?.createdAt ?? Date.now(),
+            updatedAt: Date.now(),
         }),
     );
     item.status = "done";
@@ -617,6 +696,8 @@ export const startBatch = (
             mode: input.mode,
             format: input.format === "mp3" ? "mp3" : "wav",
             targetBpm: input.targetBpm,
+            sourceBpm: input.sourceBpm,
+            bpm: null,
             status: "pending",
             stageLabel: "排队中",
             progress: 0,

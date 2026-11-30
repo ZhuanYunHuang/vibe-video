@@ -10,6 +10,7 @@ export type UploadItem = {
     format: string;
     sizeBytes: number;
     bpm: number | null;
+    bpmCandidates: number[];
     targetBpm: string;
     mode: SeparateMode;
     measuring: boolean;
@@ -31,7 +32,8 @@ export type AudioJobItem = {
     mode: SeparateMode;
     format: OutputFormat;
     targetBpm?: number;
-    bpm?: number;
+    bpm?: number | null;
+    outputBpm?: number;
     status: "pending" | "preparing" | "separating" | "encoding" | "done" | "error" | "canceled";
     stageLabel: string;
     progress: number;
@@ -57,11 +59,13 @@ export type HistoryOutput = {
 
 export type HistoryItem = {
     slug: string;
+    variant: string;
     title: string;
     mode: SeparateMode;
     updatedAt: number;
     bpm?: number;
     targetBpm?: number;
+    outputBpm?: number;
     outDir: string;
     outputs: HistoryOutput[];
 };
@@ -189,6 +193,7 @@ export const useSeparation = () => {
                         format: data.format ?? "audio",
                         sizeBytes: data.sizeBytes ?? file.size,
                         bpm: null,
+                        bpmCandidates: [],
                         targetBpm: "",
                         mode: "two-stems",
                         measuring: false,
@@ -226,9 +231,14 @@ export const useSeparation = () => {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ uploadId }),
             });
-            const data = (await res.json()) as { bpm?: number; error?: string };
+            const data = (await res.json()) as { bpm?: number; candidates?: number[]; error?: string };
             if (!res.ok || typeof data.bpm !== "number") throw new Error(data.error ?? `BPM 测量失败 ${res.status}`);
-            setFiles((prev) => prev.map((file) => (file.uploadId === uploadId ? { ...file, bpm: data.bpm ?? null } : file)));
+            const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+            setFiles((prev) =>
+                prev.map((file) =>
+                    file.uploadId === uploadId ? { ...file, bpm: data.bpm ?? null, bpmCandidates: candidates } : file,
+                ),
+            );
         } catch (err) {
             setError(err instanceof Error ? err.message : String(err));
         } finally {
@@ -244,6 +254,19 @@ export const useSeparation = () => {
         setFiles((prev) => prev.map((file) => (file.uploadId === uploadId ? { ...file, targetBpm: value } : file)));
     }, []);
 
+    // 手动校正原曲 BPM（半速/倍速误判时可直接改）
+    const setBpm = useCallback((uploadId: string, value: string) => {
+        setFiles((prev) =>
+            prev.map((file) => {
+                if (file.uploadId !== uploadId) return file;
+                const trimmed = value.trim();
+                if (!trimmed) return { ...file, bpm: null };
+                const parsed = Number(trimmed);
+                return Number.isFinite(parsed) ? { ...file, bpm: parsed } : file;
+            }),
+        );
+    }, []);
+
     const start = useCallback(async () => {
         setError(null);
         if (!files.length) {
@@ -251,6 +274,10 @@ export const useSeparation = () => {
             return;
         }
         for (const file of files) {
+            if (file.bpm !== null && (file.bpm < TARGET_MIN || file.bpm > TARGET_MAX)) {
+                setError("原曲 BPM 需在 40–300 之间");
+                return;
+            }
             if (file.targetBpm.trim() && parseTargetBpm(file.targetBpm) === undefined) {
                 setError("目标 BPM 需在 40–300 之间");
                 return;
@@ -266,6 +293,7 @@ export const useSeparation = () => {
                         mode: file.mode,
                         format,
                         targetBpm: parseTargetBpm(file.targetBpm),
+                        sourceBpm: file.bpm ?? undefined,
                     })),
                 }),
             });
@@ -313,6 +341,7 @@ export const useSeparation = () => {
         removeFile,
         measureBpm,
         setMode,
+        setBpm,
         setTargetBpm,
         format,
         setFormat,

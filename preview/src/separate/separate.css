@@ -121,11 +121,47 @@
     font-size: 12px;
 }
 
-.sep-bpm-val {
-    min-width: 96px;
+.sep-bpm-edit {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--sub);
+}
+
+.sep-bpm-edit input {
+    width: 84px;
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #12151d;
+    color: var(--accent-2);
     font-family: "Cascadia Code", Consolas, monospace;
     font-size: 12px;
-    color: var(--accent-2);
+}
+
+.sep-bpm-fix {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.sep-bpm-fix button {
+    padding: 5px 8px;
+    font-size: 11px;
+}
+
+.sep-bpm-fix button:disabled {
+    opacity: 0.4;
+}
+
+.sep-bpm-suspect {
+    padding: 2px 7px;
+    border: 1px solid #a16207;
+    border-radius: 999px;
+    color: #fbbf24;
+    font-size: 11px;
+    white-space: nowrap;
 }
 
 .sep-target {
@@ -246,6 +282,50 @@
     border-top: none;
 }
 
+.sep-bpm-badge {
+    padding: 3px 9px;
+    border: 1px solid var(--accent);
+    border-radius: 999px;
+    color: var(--accent-2);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.sep-history-group {
+    margin-top: 22px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+}
+
+.sep-history-group:first-of-type {
+    margin-top: 10px;
+    padding-top: 0;
+    border-top: none;
+}
+
+.sep-history-group-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 10px;
+}
+
+.sep-history-group-title {
+    overflow: hidden;
+    font-size: 14px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.sep-history-group-count {
+    color: var(--sub);
+    font-size: 11px;
+    white-space: nowrap;
+}
+
 .sep-item-row {
     display: flex;
     align-items: center;
@@ -361,6 +441,16 @@
     flex-wrap: wrap;
     gap: 8px;
     font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 11px;
+    color: #7c8798;
+}
+
+.sep-item-config {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-left: 18px;
     font-size: 11px;
     color: #7c8798;
 }

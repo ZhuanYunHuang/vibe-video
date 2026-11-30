@@ -139,13 +139,21 @@ const sanitizeClipboardName = (value: string) =>
         .slice(0, 160)
         .join("");
 
-const stageClipboardFile = (projectRoot: string, slug: string, name: string, source: string, title: string) => {
+const stageClipboardFile = (
+    projectRoot: string,
+    slug: string,
+    name: string,
+    source: string,
+    title: string,
+    outputBpm?: number,
+) => {
     const ext = path.extname(name).toLowerCase();
     const base = path.basename(name, path.extname(name));
     const stem = base.startsWith(`${slug}-`) ? base.slice(slug.length + 1) : "";
     const safeTitle = sanitizeClipboardName(title) || slug;
     const label = STEM_LABELS[stem] ?? stem;
-    const displayName = label ? `${safeTitle}（${label}）${ext}` : `${safeTitle}${ext}`;
+    const suffix = [label, outputBpm ? `${Number(outputBpm.toFixed(2))}BPM` : ""].filter(Boolean).join(" · ");
+    const displayName = suffix ? `${safeTitle}（${suffix}）${ext}` : `${safeTitle}${ext}`;
     const dir = path.join(projectRoot, "work", "clipboard");
     fs.mkdirSync(dir, { recursive: true });
     for (const entry of fs.readdirSync(dir)) {
@@ -254,7 +262,13 @@ const parseItems = (raw: unknown): SeparateItemInput[] | string => {
             if (!Number.isFinite(value) || value < 40 || value > 300) return "目标 BPM 需在 40–300 之间";
             targetBpm = value;
         }
-        items.push({ uploadId, mode: mode as SeparateMode, format, targetBpm });
+        let sourceBpm: number | undefined;
+        if (record.sourceBpm !== undefined && record.sourceBpm !== null) {
+            const value = Number(record.sourceBpm);
+            if (!Number.isFinite(value) || value < 40 || value > 300) return "源 BPM 需在 40–300 之间";
+            sourceBpm = value;
+        }
+        items.push({ uploadId, mode: mode as SeparateMode, format, targetBpm, sourceBpm });
     }
     return items;
 };
@@ -330,7 +344,10 @@ export const audioPlugin = ({ projectRoot }: { projectRoot: string }): Plugin =>
                     const uploadId = typeof body.uploadId === "string" ? body.uploadId : "";
                     if (!isValidUploadId(uploadId)) return json(res, 400, { error: "非法 uploadId" });
                     const result = await detectBpm(projectRoot, uploadId);
-                    return json(res, 200, { bpm: Number(result.bpm.toFixed(2)) });
+                    return json(res, 200, {
+                        bpm: Number(result.bpm.toFixed(2)),
+                        candidates: result.candidates.map((value) => Number(value.toFixed(2))),
+                    });
                 }
 
                 if (url.pathname === "/api/audio/separate" && req.method === "POST") {
@@ -365,7 +382,8 @@ export const audioPlugin = ({ projectRoot }: { projectRoot: string }): Plugin =>
                     if (process.platform !== "win32") return json(res, 400, { error: "仅支持在 Windows 上打开目录" });
                     const body = await readJson(req);
                     const slug = typeof body.slug === "string" ? body.slug : "";
-                    const dir = resolveHistoryDir(projectRoot, slug);
+                    const variant = typeof body.variant === "string" ? body.variant : "root";
+                    const dir = resolveHistoryDir(projectRoot, slug, variant);
                     if (!dir) return json(res, 404, { error: "历史成品目录不存在" });
                     try {
                         await new Promise<void>((resolve, reject) => {
@@ -385,18 +403,20 @@ export const audioPlugin = ({ projectRoot }: { projectRoot: string }): Plugin =>
                 if (url.pathname === "/api/audio/history/copy" && req.method === "POST") {
                     const body = await readJson(req);
                     const slug = typeof body.slug === "string" ? body.slug : "";
+                    const variant = typeof body.variant === "string" ? body.variant : "root";
                     const name = typeof body.name === "string" ? body.name : "";
-                    const found = resolveHistoryFile(projectRoot, slug, name);
+                    const found = resolveHistoryFile(projectRoot, slug, variant, name);
                     if (!found) return json(res, 404, { error: "历史成品不存在" });
-                    const staged = stageClipboardFile(projectRoot, slug, name, found.abs, found.title);
+                    const staged = stageClipboardFile(projectRoot, slug, name, found.abs, found.title, found.outputBpm);
                     await copyFileToClipboard(staged.dest);
                     return json(res, 200, { ok: true, name: staged.displayName });
                 }
 
                 if (url.pathname === "/api/audio/history/file" && req.method === "GET") {
                     const slug = url.searchParams.get("slug") ?? "";
+                    const variant = url.searchParams.get("variant") ?? "root";
                     const name = url.searchParams.get("name") ?? "";
-                    const found = resolveHistoryFile(projectRoot, slug, name);
+                    const found = resolveHistoryFile(projectRoot, slug, variant, name);
                     if (!found) return json(res, 404, { error: "历史成品不存在" });
                     return serveAudio(res, found.abs, found.contentType, req.headers.range);
                 }

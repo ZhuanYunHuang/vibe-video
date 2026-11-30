@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { MAX_FILES, useSeparation, type OutputFormat, type SeparateMode } from "./useSeparation";
 import "./separate.css";
 
@@ -25,6 +25,9 @@ const modeLabel = (mode: SeparateMode) => MODE_OPTIONS.find((option) => option.v
 
 const formatBpm = (value: number) => String(Math.round(value * 100) / 100);
 
+const isRetempo = (item: { bpm?: number | null; targetBpm?: number }) =>
+    Boolean(item.targetBpm && item.bpm && Math.abs(item.targetBpm - item.bpm) >= 0.01);
+
 export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     const sep = useSeparation();
     const inputRef = useRef<HTMLInputElement | null>(null);
@@ -35,18 +38,32 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     const running = sep.job?.status === "running";
     const locked = running || sep.uploading > 0;
     const keyword = sep.historyQuery.trim().toLowerCase();
-    const historyItems = keyword ? sep.history.filter((item) => `${item.title} ${item.slug}`.toLowerCase().includes(keyword)) : sep.history;
+    const historyItems = keyword
+        ? sep.history.filter((item) => `${item.title} ${item.slug} ${item.outputBpm ?? ""}`.toLowerCase().includes(keyword))
+        : sep.history;
+    const historyGroups = useMemo(() => {
+        const map = new Map<string, { slug: string; title: string; items: typeof sep.history }>();
+        for (const item of historyItems) {
+            const group = map.get(item.slug);
+            if (group) group.items.push(item);
+            else map.set(item.slug, { slug: item.slug, title: item.title, items: [item] });
+        }
+        return Array.from(map.values()).map((group) => ({
+            ...group,
+            items: [...group.items].sort((a, b) => b.updatedAt - a.updatedAt),
+        }));
+    }, [historyItems, sep.history]);
 
-    const copyToWechat = async (slug: string, stem: string, preferWav: boolean) => {
-        const key = `${slug}-${stem}`;
-        const name = `${key}.${preferWav ? "wav" : "mp3"}`;
+    const copyToWechat = async (slug: string, variant: string, stem: string, preferWav: boolean) => {
+        const key = `${slug}-${variant}-${stem}`;
+        const name = `${slug}-${stem}.${preferWav ? "wav" : "mp3"}`;
         setCopyingKey(key);
         setActionTip(null);
         try {
             const res = await fetch("/api/audio/history/copy", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ slug, name }),
+                body: JSON.stringify({ slug, variant, name }),
             });
             const data = (await res.json()) as { error?: string; name?: string };
             if (!res.ok) throw new Error(data.error ?? `复制失败 ${res.status}`);
@@ -58,14 +75,14 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         }
     };
 
-    const openHistoryDir = async (slug: string) => {
-        setOpeningKey(slug);
+    const openHistoryDir = async (slug: string, variant: string) => {
+        setOpeningKey(`${slug}-${variant}`);
         setActionTip(null);
         try {
             const res = await fetch("/api/audio/history/open", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ slug }),
+                body: JSON.stringify({ slug, variant }),
             });
             const data = (await res.json()) as { error?: string };
             if (!res.ok) throw new Error(data.error ?? `打开目录失败 ${res.status}`);
@@ -127,7 +144,19 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 />
             </div>
 
-            {sep.files.map((file) => (
+            {sep.files.map((file) => {
+                const bpm = file.bpm;
+                const measuredBpm = file.bpmCandidates[0];
+                const atMeasured = bpm !== null && measuredBpm !== undefined && Math.abs(bpm - measuredBpm) < 0.005;
+                const doubleCandidate =
+                    atMeasured && measuredBpm !== undefined
+                        ? file.bpmCandidates.find((candidate) => Math.abs(candidate / measuredBpm - 2) < 0.05)
+                        : undefined;
+                const halfCandidate =
+                    atMeasured && measuredBpm !== undefined
+                        ? file.bpmCandidates.find((candidate) => Math.abs(measuredBpm / candidate - 2) < 0.05)
+                        : undefined;
+                return (
                 <div className="sep-file" key={file.uploadId}>
                     <div className="sep-file-main">
                         <div className="sep-file-name" title={file.name}>
@@ -142,7 +171,52 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         <button disabled={locked || file.measuring} onClick={() => void sep.measureBpm(file.uploadId)}>
                             {file.measuring ? "测速中…" : "测量 BPM"}
                         </button>
-                        <span className="sep-bpm-val">{file.bpm === null ? "未测" : `${file.bpm.toFixed(2)} BPM`}</span>
+                        <label className="sep-bpm-edit">
+                            原曲
+                            <input
+                                type="number"
+                                min={40}
+                                max={300}
+                                step={0.01}
+                                placeholder="未测"
+                                value={bpm === null ? "" : Number(bpm.toFixed(2))}
+                                disabled={locked || file.measuring}
+                                onChange={(e) => sep.setBpm(file.uploadId, e.target.value)}
+                            />
+                            BPM
+                        </label>
+                        <span className="sep-bpm-fix">
+                            <button
+                                type="button"
+                                disabled={locked || bpm === null || bpm / 2 < 40}
+                                onClick={() => {
+                                    if (bpm === null) return;
+                                    sep.setBpm(file.uploadId, String(Number((bpm / 2).toFixed(2))));
+                                }}
+                            >
+                                ÷2
+                            </button>
+                            <button
+                                type="button"
+                                disabled={locked || bpm === null || bpm * 2 > 300}
+                                onClick={() => {
+                                    if (bpm === null) return;
+                                    sep.setBpm(file.uploadId, String(Number((bpm * 2).toFixed(2))));
+                                }}
+                            >
+                                ×2
+                            </button>
+                            {doubleCandidate !== undefined ? (
+                                <span className="sep-bpm-suspect">
+                                    疑似半速（另有 {formatBpm(doubleCandidate)} BPM 候选），点 ×2
+                                </span>
+                            ) : null}
+                            {halfCandidate !== undefined ? (
+                                <span className="sep-bpm-suspect">
+                                    疑似倍速（另有 {formatBpm(halfCandidate)} BPM 候选），点 ÷2
+                                </span>
+                            ) : null}
+                        </span>
                         <label className="sep-target">
                             目标 BPM
                             <input
@@ -175,7 +249,8 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         移除
                     </button>
                 </div>
-            ))}
+                );
+            })}
 
             <div className="sep-actions">
                 <button className="primary" disabled={!sep.files.length || locked} onClick={() => void sep.start()}>
@@ -214,6 +289,15 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                 <span className="sep-item-stage">
                                     {item.stageLabel}
                                     {item.status === "separating" ? ` ${Math.round(item.progress)}%` : ""}
+                                </span>
+                            </div>
+
+                            <div className="sep-item-config">
+                                {item.outputBpm ? <span className="sep-bpm-badge">成品 {formatBpm(item.outputBpm)} BPM</span> : null}
+                                <span>
+                                    {modeLabel(item.mode)}
+                                    {item.bpm ? ` · 原曲 ${formatBpm(item.bpm)} BPM` : ""}
+                                    {isRetempo(item) ? ` → 变速 ${formatBpm(item.targetBpm as number)} BPM` : " · 原速"}
                                 </span>
                             </div>
 
@@ -258,7 +342,7 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                     <div className="sep-history-title">
                         <h2>历史分离</h2>
                         <span>
-                            {sep.history.length} 条{sep.historyBpmLoading ? " · 正在补算 BPM…" : ""}
+                            {historyGroups.length} 首 · {sep.history.length} 个版本{sep.historyBpmLoading ? " · 正在补算 BPM…" : ""}
                         </span>
                     </div>
                     <input
@@ -278,59 +362,73 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 ) : historyItems.length === 0 ? (
                     <div className="sep-history-empty">{sep.history.length ? "没有匹配的歌曲" : "还没有分离记录"}</div>
                 ) : (
-                    historyItems.map((item) => (
-                        <div className="sep-item" key={item.slug}>
-                            <div className="sep-item-row">
-                                <span className="sep-item-name" title={item.title}>
-                                    {item.title}
+                    historyGroups.map((group) => (
+                        <div className="sep-history-group" key={group.slug}>
+                            <div className="sep-history-group-head">
+                                <span className="sep-history-group-title" title={group.title}>
+                                    {group.title}
                                 </span>
-                                <span className="sep-item-stage">
-                                    {modeLabel(item.mode)} · BPM {item.bpm ? formatBpm(item.bpm) : "—"}
-                                    {item.targetBpm ? ` → ${formatBpm(item.targetBpm)}` : ""} · {formatTime(item.updatedAt)}
-                                </span>
+                                <span className="sep-history-group-count">{group.items.length} 个 BPM 版本</span>
                             </div>
-                            <div className="sep-outputs">
-                                {item.outputs.map((out) => (
-                                    <div className="sep-output" key={out.stem}>
-                                        <div className="sep-output-name">
-                                            {out.label} · {out.stem}
-                                        </div>
-                                        <audio className="sep-audio" controls preload="none" src={out.wavUrl || out.mp3Url} />
-                                        <div className="sep-downloads">
-                                            {out.wavUrl ? (
-                                                <a href={out.wavUrl} download={`${item.slug}-${out.stem}.wav`}>
-                                                    WAV
-                                                </a>
-                                            ) : null}
-                                            {out.mp3Url ? (
-                                                <a href={out.mp3Url} download={`${item.slug}-${out.stem}.mp3`}>
-                                                    MP3 320k
-                                                </a>
-                                            ) : null}
+
+                            {group.items.map((item) => (
+                                <div className="sep-item" key={`${item.slug}-${item.variant}`}>
+                                    <div className="sep-item-row">
+                                        <span className="sep-bpm-badge">
+                                            成品 {item.outputBpm ? `${formatBpm(item.outputBpm)} BPM` : "—"}
+                                        </span>
+                                        <span className="sep-item-stage">
+                                            {modeLabel(item.mode)} · {item.bpm ? `原曲 ${formatBpm(item.bpm)} BPM` : "BPM —"}
+                                            {isRetempo(item) ? ` → 变速 ${formatBpm(item.targetBpm as number)} BPM` : " · 原速"} ·{" "}
+                                            {formatTime(item.updatedAt)}
+                                        </span>
+                                    </div>
+                                    <div className="sep-outputs">
+                                        {item.outputs.map((out) => (
+                                            <div className="sep-output" key={out.stem}>
+                                                <div className="sep-output-name">
+                                                    {out.label} · {out.stem}
+                                                </div>
+                                                <audio className="sep-audio" controls preload="none" src={out.wavUrl || out.mp3Url} />
+                                                <div className="sep-downloads">
+                                                    {out.wavUrl ? (
+                                                        <a href={out.wavUrl} download={`${item.slug}-${out.stem}.wav`}>
+                                                            WAV
+                                                        </a>
+                                                    ) : null}
+                                                    {out.mp3Url ? (
+                                                        <a href={out.mp3Url} download={`${item.slug}-${out.stem}.mp3`}>
+                                                            MP3 320k
+                                                        </a>
+                                                    ) : null}
+                                                    <button
+                                                        type="button"
+                                                        className="sep-copy"
+                                                        disabled={copyingKey !== null}
+                                                        onClick={() =>
+                                                            void copyToWechat(item.slug, item.variant, out.stem, Boolean(out.wavUrl))
+                                                        }
+                                                    >
+                                                        {copyingKey === `${item.slug}-${item.variant}-${out.stem}` ? "复制中…" : "复制"}
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        ))}
+                                        <div className="sep-outdir">
+                                            <span>
+                                                成品目录：<code>{item.outDir}</code>
+                                            </span>
                                             <button
-                                                type="button"
-                                                className="sep-copy"
-                                                disabled={copyingKey !== null}
-                                                onClick={() => void copyToWechat(item.slug, out.stem, Boolean(out.wavUrl))}
+                                                className="sep-open"
+                                                disabled={openingKey !== null}
+                                                onClick={() => void openHistoryDir(item.slug, item.variant)}
                                             >
-                                                {copyingKey === `${item.slug}-${out.stem}` ? "复制中…" : "复制"}
+                                                {openingKey === `${item.slug}-${item.variant}` ? "打开中…" : "打开目录"}
                                             </button>
                                         </div>
                                     </div>
-                                ))}
-                                <div className="sep-outdir">
-                                    <span>
-                                        成品目录：<code>{item.outDir}</code>
-                                    </span>
-                                    <button
-                                        className="sep-open"
-                                        disabled={openingKey !== null}
-                                        onClick={() => void openHistoryDir(item.slug)}
-                                    >
-                                        {openingKey === item.slug ? "打开中…" : "打开目录"}
-                                    </button>
                                 </div>
-                            </div>
+                            ))}
                         </div>
                     ))
                 )}
