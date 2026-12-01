@@ -2,20 +2,9 @@ import React, { useEffect, useState } from "react";
 import { FPS } from "@src/shared/core/timing";
 import { ALL_ITEMS, MOTION_ITEM, STYLE_ITEMS, VIDEO_ITEMS, type PreviewItem } from "./data/items";
 import { PlayerPage } from "./player/PlayerPage";
+import { GifPage } from "./gif/GifPage";
 import { SeparatePage } from "./separate/SeparatePage";
-
-type Route = { page: "home" | "separate"; videoId: string | null; debug: boolean; frame?: number };
-
-const readRoute = (): Route => {
-    const p = new URLSearchParams(window.location.search);
-    const f = Number(p.get("f"));
-    return {
-        page: window.location.pathname === "/separate" ? "separate" : "home",
-        videoId: p.get("v"),
-        debug: p.get("debug") === "1",
-        frame: p.get("f") !== null && Number.isFinite(f) ? f : undefined,
-    };
-};
+import { pushRoute, readRoute, type Route } from "./router";
 
 const prettyDuration = (frames: number) => {
     const s = Math.round(frames / FPS);
@@ -50,18 +39,26 @@ export const App: React.FC = () => {
         if (videoId) q.set("v", videoId);
         if (debug) q.set("debug", "1");
         if (route.frame !== undefined) q.set("f", String(route.frame));
-        const url = q.toString() ? `/?${q.toString()}` : "/";
-        window.history.pushState(null, "", url);
+        pushRoute("home", q.toString());
         setRoute({ page: "home", videoId, debug, frame: videoId ? undefined : route.frame });
     };
 
     const goSeparate = () => {
-        window.history.pushState(null, "", "/separate");
+        pushRoute("separate");
         setRoute({ page: "separate", videoId: null, debug: false });
+    };
+
+    const goGif = () => {
+        pushRoute("gif");
+        setRoute({ page: "gif", videoId: null, debug: false });
     };
 
     if (route.page === "separate") {
         return <SeparatePage onBack={() => go(null)} />;
+    }
+
+    if (route.page === "gif") {
+        return <GifPage onBack={() => go(null)} />;
     }
 
     const item = route.videoId ? ALL_ITEMS.find((v) => v.id === route.videoId) : undefined;
@@ -86,6 +83,9 @@ export const App: React.FC = () => {
                     <div>127.0.0.1:5180</div>
                     <button className="primary home-tool" onClick={goSeparate}>
                         歌曲分离工具 →
+                    </button>
+                    <button className="primary home-tool" onClick={goGif}>
+                        图片动图 →
                     </button>
                 </div>
             </header>

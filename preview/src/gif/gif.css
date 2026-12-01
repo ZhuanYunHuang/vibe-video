@@ -1,0 +1,369 @@
+/* ---------- 图片生成动图 ---------- */
+
+.gif-page {
+    min-height: 100%;
+    padding: 40px 56px 64px;
+    background: radial-gradient(120% 80% at 70% 0%, #1a2030 0%, #0b0d12 55%, #08090d 100%);
+}
+
+.gif-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 22px;
+    margin-bottom: 26px;
+}
+
+.gif-head > button {
+    flex: 0 0 auto;
+}
+
+.gif-head h1 {
+    margin: 0 0 8px;
+    font-size: 34px;
+    letter-spacing: 2px;
+}
+
+.gif-head p {
+    margin: 0;
+    max-width: 760px;
+    color: var(--sub);
+    font-size: 14px;
+    line-height: 1.7;
+}
+
+.gif-count {
+    margin-left: auto;
+    padding: 8px 14px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 12px;
+    color: var(--accent-2);
+    white-space: nowrap;
+}
+
+.gif-drop {
+    padding: 34px 24px;
+    margin-bottom: 18px;
+    border: 1px dashed #3a4354;
+    border-radius: 16px;
+    background: #11151d;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.gif-drop:hover,
+.gif-drop.over {
+    border-color: var(--accent);
+    background: #f9731612;
+}
+
+.gif-drop.locked {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.gif-drop-title {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 1px;
+}
+
+.gif-drop-sub {
+    margin-top: 8px;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 11px;
+    color: var(--sub);
+}
+
+.gif-file {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 16px;
+    padding: 14px 16px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel);
+}
+
+.gif-source {
+    width: 88px;
+    height: 88px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    object-fit: cover;
+    background: #0f1218;
+}
+
+.gif-file-main {
+    flex: 1 1 200px;
+    min-width: 0;
+}
+
+.gif-file-name {
+    font-size: 14px;
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.gif-file-meta {
+    margin-top: 4px;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 11px;
+    color: var(--sub);
+}
+
+.gif-remove {
+    color: #fca5a5;
+}
+
+.gif-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    margin-top: 18px;
+}
+
+.gif-style,
+.gif-duration {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--sub);
+}
+
+.gif-style select,
+.gif-duration input {
+    padding: 7px 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #12151d;
+    color: var(--ink);
+    font-size: 12px;
+}
+
+.gif-duration input {
+    width: 76px;
+    font-family: "Cascadia Code", Consolas, monospace;
+}
+
+.gif-hint {
+    font-size: 11px;
+    color: #5f6b80;
+}
+
+.gif-error {
+    margin-top: 14px;
+    padding: 10px 12px;
+    border: 1px solid #7f1d1d;
+    border-radius: 8px;
+    background: #7f1d1d33;
+    color: #fecaca;
+    font-size: 12px;
+    line-height: 1.6;
+}
+
+.gif-tip {
+    margin: 8px 0 4px;
+    font-size: 12px;
+    color: var(--ok);
+}
+
+.gif-tip.error {
+    color: var(--err);
+}
+
+.gif-history {
+    margin-top: 36px;
+    padding-top: 26px;
+    border-top: 1px solid var(--line);
+}
+
+.gif-history-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 12px;
+}
+
+.gif-history-title {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+}
+
+.gif-history-title h2 {
+    margin: 0;
+    font-size: 20px;
+}
+
+.gif-history-title span {
+    color: var(--sub);
+    font-size: 13px;
+}
+
+.gif-search {
+    width: 280px;
+    max-width: 100%;
+    padding: 9px 13px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: #11151d;
+    color: var(--ink);
+    font-size: 13px;
+}
+
+.gif-search:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+.gif-empty {
+    padding: 22px 0;
+    color: var(--sub);
+    font-size: 14px;
+}
+
+.gif-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 16px;
+}
+
+.gif-item {
+    display: flex;
+    gap: 14px;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel);
+}
+
+.gif-thumb {
+    flex: 0 0 auto;
+    width: 132px;
+    height: 132px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    object-fit: contain;
+    background: #0f1218;
+}
+
+.gif-item-main {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.gif-item-title {
+    overflow: hidden;
+    font-size: 14px;
+    font-weight: 700;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.gif-item-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 11px;
+    color: var(--sub);
+}
+
+.gif-badge {
+    padding: 2px 8px;
+    border: 1px solid var(--accent);
+    border-radius: 999px;
+    color: var(--accent-2);
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.gif-item-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+    font-size: 11px;
+}
+
+.gif-download {
+    padding: 4px 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: var(--sub);
+    text-decoration: none;
+}
+
+.gif-download:hover {
+    border-color: var(--accent);
+    color: var(--accent-2);
+}
+
+.gif-copy,
+.gif-open {
+    padding: 4px 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--sub);
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.gif-copy:hover:not(:disabled),
+.gif-open:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent-2);
+}
+
+.gif-copy:disabled,
+.gif-open:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+.gif-outdir {
+    margin-top: 8px;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 11px;
+    color: #7c8798;
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 900px) {
+    .gif-page {
+        padding: 26px 22px 48px;
+    }
+    .gif-head {
+        flex-wrap: wrap;
+    }
+    .gif-head h1 {
+        font-size: 28px;
+    }
+    .gif-count {
+        margin-left: 0;
+    }
+    .gif-history-head {
+        flex-direction: column;
+        align-items: stretch;
+    }
+    .gif-search {
+        width: 100%;
+    }
+    .gif-list {
+        grid-template-columns: 1fr;
+    }
+}
