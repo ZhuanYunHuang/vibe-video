@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -217,15 +217,29 @@ const runProcess = (
         });
     });
 
-const slugify = (name: string, fallback: string) => {
+// 用完整文件名生成 slug：保留中文歌名，保证「同一首歌」才落到同一目录/同一分组，
+// 避免只保留 ASCII 时把同歌手的多首歌都归到歌手名（如 d-shine、keyng）。
+const slugify = (name: string) => {
     const base = name.replace(/\.[^.]+$/, "");
-    const slug = base
-        .replace(/[^A-Za-z0-9._-]+/g, "-")
+    const normalized = base
+        .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, "-")
+        .replace(/\s+/g, "-")
         .replace(/-+/g, "-")
         .replace(/^[-.]+|[-.]+$/g, "")
         .toLowerCase();
-    return slug || fallback;
+    const hash = createHash("sha1").update(base).digest("hex").slice(0, 8);
+    if (!normalized) return `song-${hash}`;
+    if (normalized.length > 80) return `${normalized.slice(0, 71)}-${hash}`;
+    return normalized;
 };
+
+const isValidSlug = (slug: string) =>
+    slug.length > 0 &&
+    slug.length <= 200 &&
+    !slug.includes("..") &&
+    path.basename(slug) === slug &&
+    !/[<>:"/\\|?*\u0000-\u001f]/.test(slug) &&
+    !/[. ]$/.test(slug);
 
 const atempoChain = (ratio: number) => {
     const parts: string[] = [];
@@ -273,7 +287,7 @@ const bpmVariantKey = (bpm?: number | null) =>
 const variantPattern = /^bpm-[A-Za-z0-9._-]+$/;
 
 const resolveVariantDir = (projectRoot: string, slug: string, variant: string): string | null => {
-    if (!/^[A-Za-z0-9._-]+$/.test(slug) || slug.includes("..")) return null;
+    if (!isValidSlug(slug)) return null;
     const songDir = path.join(historyRoot(projectRoot), slug);
     if (variant === "root") return songDir;
     if (!variantPattern.test(variant) || path.basename(variant) !== variant) return null;
@@ -331,6 +345,7 @@ export const listHistory = (projectRoot: string): HistoryItem[] => {
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         const slug = entry.name;
+        if (!isValidSlug(slug)) continue;
         const songDir = path.join(root, slug);
         const dirs: { variant: string; dir: string }[] = [];
         if (fs.existsSync(path.join(songDir, "meta.json"))) dirs.push({ variant: "root", dir: songDir });
@@ -450,6 +465,7 @@ export const backfillHistoryBpm = async (projectRoot: string): Promise<number> =
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         const slug = entry.name;
+        if (!isValidSlug(slug)) continue;
         const songDir = path.join(root, slug);
         const dirs: string[] = [];
         if (fs.existsSync(path.join(songDir, "meta.json"))) dirs.push(songDir);
@@ -681,7 +697,7 @@ export const startBatch = (
     const used = new Set<string>();
     const jobItems: AudioJobItem[] = items.map((input) => {
         const meta = readUploadMeta(projectRoot, input.uploadId);
-        const baseSlug = slugify(meta?.name ?? `song-${input.uploadId}`, `song-${input.uploadId.slice(0, 6)}`);
+        const baseSlug = slugify(meta?.name ?? `song-${input.uploadId}`);
         let slug = baseSlug;
         let index = 2;
         while (used.has(slug)) {

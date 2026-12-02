@@ -1,10 +1,17 @@
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 
 export type GifStyle = "breath";
+
+export type WatermarkRect = {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+};
 
 export type GifHistoryItem = {
     slug: string;
@@ -18,6 +25,7 @@ export type GifHistoryItem = {
     createdAt: number;
     updatedAt: number;
     gifUrl: string;
+    stillUrl?: string;
     outDir: string;
 };
 
@@ -42,14 +50,15 @@ export const GIF_MAX_BYTES = 30 * 1024 * 1024;
 export const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp"]);
 export const GIF_STYLE_LABEL: Record<GifStyle, string> = { breath: "呼吸循环" };
 
-const MAX_SIDE = 480;
 const FPS = 25;
 const ZOOM_AMPLITUDE = 0.05;
+export const GIF_DEFAULT_SIZE = 1080;
+export const GIF_MIN_SIZE = 240;
+export const GIF_MAX_SIZE = 1920;
 export const GIF_MIN_DURATION = 1;
 export const GIF_MAX_DURATION = 10;
-export const GIF_DEFAULT_DURATION = 3;
+export const GIF_DEFAULT_DURATION = 5;
 const UPLOAD_ID_PATTERN = /^[a-z0-9]{8,32}$/;
-const SLUG_PATTERN = /^[A-Za-z0-9._-]+$/;
 const FFMPEG_TIMEOUT = 120_000;
 
 let activeChild: ReturnType<typeof spawn> | null = null;
@@ -125,17 +134,28 @@ const findFfmpeg = (projectRoot: string) => findTool(projectRoot, process.platfo
 
 const findFfprobe = (projectRoot: string) => findTool(projectRoot, process.platform === "win32" ? "ffprobe.exe" : "ffprobe");
 
-const slugify = (name: string, fallback: string) => {
+// 用完整文件名生成 slug，保留中文，避免不同图片只按 ASCII 前缀落到同一目录
+const slugify = (name: string) => {
     const base = name.replace(/\.[^.]+$/, "");
-    const slug = base
-        .replace(/[^A-Za-z0-9._-]+/g, "-")
+    const normalized = base
+        .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, "-")
+        .replace(/\s+/g, "-")
         .replace(/-+/g, "-")
         .replace(/^[-.]+|[-.]+$/g, "")
         .toLowerCase();
-    return slug || fallback;
+    const hash = createHash("sha1").update(base).digest("hex").slice(0, 8);
+    if (!normalized) return `image-${hash}`;
+    if (normalized.length > 80) return `${normalized.slice(0, 71)}-${hash}`;
+    return normalized;
 };
 
-const isValidSlug = (slug: string) => SLUG_PATTERN.test(slug) && !slug.includes("..");
+const isValidSlug = (slug: string) =>
+    slug.length > 0 &&
+    slug.length <= 200 &&
+    !slug.includes("..") &&
+    path.basename(slug) === slug &&
+    !/[<>:"/\\|?*\u0000-\u001f]/.test(slug) &&
+    !/[. ]$/.test(slug);
 
 export const readUploadMeta = (projectRoot: string, uploadId: string): GifUploadMeta | null => {
     if (!isValidUploadId(uploadId)) return null;
@@ -258,6 +278,48 @@ const renderFrame = (rgba: Buffer, width: number, height: number, zoom: number) 
     return out;
 };
 
+// 去水印：用区域内侧四条边界的像素做反距离加权填充，尽量保留周围画面
+const fillWatermark = (rgba: Buffer, width: number, height: number, rect: WatermarkRect) => {
+    const x0 = Math.max(0, Math.min(width - 1, Math.round(rect.x * width)));
+    const y0 = Math.max(0, Math.min(height - 1, Math.round(rect.y * height)));
+    const x1 = Math.max(x0 + 1, Math.min(width, Math.round((rect.x + rect.w) * width)));
+    const y1 = Math.max(y0 + 1, Math.min(height, Math.round((rect.y + rect.h) * height)));
+    if (x0 === 0 && y0 === 0 && x1 === width && y1 === height) {
+        throw new Error("水印区域覆盖了整张图片，请重新框选");
+    }
+    const out = Buffer.from(rgba);
+    const pixel = (x: number, y: number) => (y * width + x) * 4;
+    for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+            let r = 0;
+            let g = 0;
+            let b = 0;
+            let a = 0;
+            let total = 0;
+            const add = (sx: number, sy: number, weight: number) => {
+                if (weight <= 0) return;
+                const p = pixel(sx, sy);
+                r += rgba[p] * weight;
+                g += rgba[p + 1] * weight;
+                b += rgba[p + 2] * weight;
+                a += rgba[p + 3] * weight;
+                total += weight;
+            };
+            if (x0 > 0) add(x0 - 1, y, 1 / (x - x0 + 1));
+            if (x1 < width) add(x1, y, 1 / (x1 - x));
+            if (y0 > 0) add(x, y0 - 1, 1 / (y - y0 + 1));
+            if (y1 < height) add(x, y1, 1 / (y1 - y));
+            if (!total) continue;
+            const o = pixel(x, y);
+            out[o] = Math.round(r / total);
+            out[o + 1] = Math.round(g / total);
+            out[o + 2] = Math.round(b / total);
+            out[o + 3] = Math.round(a / total);
+        }
+    }
+    return out;
+};
+
 const readGifMeta = (file: string): GifMeta | null => {
     try {
         const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
@@ -289,20 +351,27 @@ const readGifMeta = (file: string): GifMeta | null => {
     }
 };
 
-const toHistoryItem = (projectRoot: string, slug: string, meta: GifMeta): GifHistoryItem => ({
-    slug,
-    title: meta.title,
-    style: meta.style,
-    width: meta.width,
-    height: meta.height,
-    fps: meta.fps,
-    frames: meta.frames,
-    durationMs: meta.durationMs,
-    createdAt: meta.createdAt,
-    updatedAt: meta.updatedAt,
-    gifUrl: `/api/gif/history/file?slug=${encodeURIComponent(slug)}&name=${encodeURIComponent(`${slug}.gif`)}`,
-    outDir: `out/gif/${slug}`,
-});
+const toHistoryItem = (projectRoot: string, slug: string, meta: GifMeta): GifHistoryItem => {
+    const stillName = `${slug}.png`;
+    const hasStill = fs.existsSync(path.join(gifRoot(projectRoot), slug, stillName));
+    return {
+        slug,
+        title: meta.title,
+        style: meta.style,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        frames: meta.frames,
+        durationMs: meta.durationMs,
+        createdAt: meta.createdAt,
+        updatedAt: meta.updatedAt,
+        gifUrl: `/api/gif/history/file?slug=${encodeURIComponent(slug)}&name=${encodeURIComponent(`${slug}.gif`)}`,
+        stillUrl: hasStill
+            ? `/api/gif/history/file?slug=${encodeURIComponent(slug)}&name=${encodeURIComponent(stillName)}`
+            : undefined,
+        outDir: `out/gif/${slug}`,
+    };
+};
 
 export const listGifHistory = (projectRoot: string): GifHistoryItem[] => {
     const root = gifRoot(projectRoot);
@@ -320,13 +389,19 @@ export const listGifHistory = (projectRoot: string): GifHistoryItem[] => {
     return items.sort((a, b) => b.updatedAt - a.updatedAt);
 };
 
-export const resolveGifFile = (projectRoot: string, slug: string, name: string): { abs: string; title: string } | null => {
-    if (!isValidSlug(slug) || path.basename(name) !== name || path.extname(name).toLowerCase() !== ".gif") return null;
+export const resolveGifFile = (
+    projectRoot: string,
+    slug: string,
+    name: string,
+): { abs: string; title: string; contentType: string } | null => {
+    if (!isValidSlug(slug) || path.basename(name) !== name) return null;
+    const ext = path.extname(name).toLowerCase();
+    if (ext !== ".gif" && ext !== ".png") return null;
     const dir = path.join(gifRoot(projectRoot), slug);
     const abs = path.join(dir, name);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return null;
     const meta = readGifMeta(path.join(dir, "meta.json"));
-    return { abs, title: meta?.title ?? slug };
+    return { abs, title: meta?.title ?? slug, contentType: ext === ".png" ? "image/png" : "image/gif" };
 };
 
 export const resolveGifDir = (projectRoot: string, slug: string): string | null => {
@@ -361,15 +436,70 @@ export const killActiveGifProcess = () => {
     activeChild = null;
 };
 
+// 逐帧写入 ffmpeg stdin，避免高分辨率长循环时在 Node 侧堆积所有帧
+const encodeGif = async (
+    projectRoot: string,
+    image: Buffer,
+    width: number,
+    height: number,
+    frameCount: number,
+    gifPath: string,
+) => {
+    const proc = spawn(
+        findFfmpeg(projectRoot),
+        ["-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-c:v", "png", "-r", String(FPS), "-i", "-", "-filter_complex", "[0:v]split[a][b];[a]palettegen=stats_mode=full[p];[b][p]paletteuse", "-loop", "0", "-y", gifPath],
+        { cwd: projectRoot, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
+    );
+    activeChild = proc;
+    let stderr = "";
+    proc.stdout?.on("data", () => undefined);
+    proc.stdin?.on("error", () => undefined);
+    proc.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+        if (stderr.length > 1_000_000) stderr = stderr.slice(-500_000);
+    });
+    const closed = new Promise<number | null>((resolve) => {
+        proc.on("error", () => resolve(null));
+        proc.on("close", (code) => resolve(code));
+    });
+    const timer = setTimeout(() => proc.kill(), 10 * 60_000);
+    try {
+        for (let i = 0; i < frameCount; i++) {
+            const zoom = 1 + (ZOOM_AMPLITUDE * (1 - Math.cos((2 * Math.PI * i) / frameCount))) / 2;
+            const png = encodePng(renderFrame(image, width, height, zoom), width, height);
+            await new Promise<void>((resolve, reject) => {
+                const stdin = proc.stdin;
+                if (!stdin || stdin.destroyed) {
+                    reject(new Error("GIF 编码进程已退出"));
+                    return;
+                }
+                stdin.write(png, (err) => (err ? reject(err) : resolve()));
+            });
+        }
+        proc.stdin?.end();
+        const code = await closed;
+        if (code !== 0) throw new Error(`GIF 编码失败：${tail(stderr)}`);
+    } finally {
+        clearTimeout(timer);
+        if (proc.exitCode === null) proc.kill();
+        if (activeChild === proc) activeChild = null;
+    }
+};
+
 export const renderGif = async (
     projectRoot: string,
     uploadId: string,
     style: GifStyle,
     durationSec: number = GIF_DEFAULT_DURATION,
+    sizePx: number = GIF_DEFAULT_SIZE,
+    watermark: WatermarkRect | null = null,
 ): Promise<GifHistoryItem> => {
     if (style !== "breath") throw new Error("不支持的动图风格");
     if (!Number.isFinite(durationSec) || durationSec < GIF_MIN_DURATION || durationSec > GIF_MAX_DURATION) {
         throw new Error(`循环时间需在 ${GIF_MIN_DURATION}–${GIF_MAX_DURATION} 秒之间`);
+    }
+    if (!Number.isFinite(sizePx) || sizePx < GIF_MIN_SIZE || sizePx > GIF_MAX_SIZE) {
+        throw new Error(`分辨率需在 ${GIF_MIN_SIZE}–${GIF_MAX_SIZE} 之间`);
     }
     const frameCount = Math.max(1, Math.round(durationSec * FPS));
     const meta = readUploadMeta(projectRoot, uploadId);
@@ -379,7 +509,7 @@ export const renderGif = async (
 
     const size = await probeSize(projectRoot, source);
     const longest = Math.max(size.width, size.height);
-    const ratio = longest > MAX_SIDE ? MAX_SIDE / longest : 1;
+    const ratio = longest > sizePx ? sizePx / longest : 1;
     const width = Math.max(2, Math.round((size.width * ratio) / 2) * 2);
     const height = Math.max(2, Math.round((size.height * ratio) / 2) * 2);
 
@@ -393,24 +523,20 @@ export const renderGif = async (
         throw new Error(`图片解码失败：${tail(decoded.stderr) || "输出尺寸不符"}`);
     }
 
-    const frames: Buffer[] = [];
-    for (let i = 0; i < frameCount; i++) {
-        const zoom = 1 + (ZOOM_AMPLITUDE * (1 - Math.cos((2 * Math.PI * i) / frameCount))) / 2;
-        frames.push(encodePng(renderFrame(decoded.stdout, width, height, zoom), width, height));
-    }
+    const image = watermark ? fillWatermark(decoded.stdout, width, height, watermark) : decoded.stdout;
 
-    const slug = slugify(meta.name, `gif-${uploadId.slice(0, 6)}`);
+    const slug = slugify(meta.name);
     const outDir = path.join(gifRoot(projectRoot), slug);
     fs.mkdirSync(outDir, { recursive: true });
     const gifPath = path.join(outDir, `${slug}.gif`);
-    const encoded = await runProcess(
-        findFfmpeg(projectRoot),
-        ["-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-c:v", "png", "-r", String(FPS), "-i", "-", "-filter_complex", "[0:v]split[a][b];[a]palettegen=stats_mode=full[p];[b][p]paletteuse", "-loop", "0", "-y", gifPath],
-        projectRoot,
-        FFMPEG_TIMEOUT,
-        Buffer.concat(frames),
-    );
-    if (encoded.code !== 0) throw new Error(`GIF 编码失败：${tail(encoded.stderr)}`);
+    const stillPath = path.join(outDir, `${slug}.png`);
+    if (watermark) {
+        // 去水印时额外输出一张静图（取呼吸动画起始帧，不缩放）
+        fs.writeFileSync(stillPath, encodePng(renderFrame(image, width, height, 1), width, height));
+    } else {
+        fs.rmSync(stillPath, { force: true });
+    }
+    await encodeGif(projectRoot, image, width, height, frameCount, gifPath);
 
     const metaFile = path.join(outDir, "meta.json");
     const existing = readGifMeta(metaFile);

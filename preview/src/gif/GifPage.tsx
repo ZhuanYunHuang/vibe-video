@@ -1,15 +1,25 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
     GIF_DEFAULT_DURATION,
+    GIF_DEFAULT_SIZE,
     GIF_MAX_DURATION,
     GIF_MIN_DURATION,
     STYLE_OPTIONS,
     useGif,
     type GifStyle,
+    type WatermarkRect,
 } from "./useGif";
 import "./gif.css";
 
 const ACCEPT = ".png,.jpg,.jpeg,.webp,.bmp,image/png,image/jpeg,image/webp,image/bmp";
+
+const SIZE_OPTIONS = [
+    { value: 1080, label: "1080p" },
+    { value: 720, label: "720p" },
+    { value: 480, label: "480p" },
+];
+
+const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
 
 const prettySize = (bytes: number) => {
     if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
@@ -29,12 +39,64 @@ export const GifPage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     const inputRef = useRef<HTMLInputElement | null>(null);
     const [style, setStyle] = useState<GifStyle>("breath");
     const [duration, setDuration] = useState(String(GIF_DEFAULT_DURATION));
+    const [size, setSize] = useState(GIF_DEFAULT_SIZE);
     const [dragging, setDragging] = useState(false);
+    const [removeWatermark, setRemoveWatermark] = useState(true);
+    const [markRect, setMarkRect] = useState<WatermarkRect | null>(null);
+    const [markDragging, setMarkDragging] = useState(false);
+    const markRef = useRef<HTMLDivElement | null>(null);
+    const markAnchorRef = useRef<{ x: number; y: number } | null>(null);
     const locked = gif.uploading || gif.generating;
     const keyword = gif.historyQuery.trim().toLowerCase();
     const historyItems = keyword
         ? gif.history.filter((item) => `${item.title} ${item.style}`.toLowerCase().includes(keyword))
         : gif.history;
+
+    // 换图后旧的框选坐标失效，清空重选
+    useEffect(() => {
+        setMarkRect(null);
+        setMarkDragging(false);
+        markAnchorRef.current = null;
+    }, [gif.upload?.uploadId]);
+
+    const pointOf = (event: React.MouseEvent<HTMLDivElement>) => {
+        const el = markRef.current;
+        if (!el) return null;
+        const box = el.getBoundingClientRect();
+        if (!box.width || !box.height) return null;
+        return {
+            x: clamp01((event.clientX - box.left) / box.width),
+            y: clamp01((event.clientY - box.top) / box.height),
+        };
+    };
+
+    const startMark = (event: React.MouseEvent<HTMLDivElement>) => {
+        if (event.button !== 0) return;
+        const point = pointOf(event);
+        if (!point) return;
+        event.preventDefault();
+        markAnchorRef.current = point;
+        setMarkDragging(true);
+        setMarkRect({ x: point.x, y: point.y, w: 0, h: 0 });
+    };
+
+    const moveMark = (event: React.MouseEvent<HTMLDivElement>) => {
+        if (!markDragging || !markAnchorRef.current) return;
+        const point = pointOf(event);
+        if (!point) return;
+        const anchor = markAnchorRef.current;
+        setMarkRect({
+            x: Math.min(anchor.x, point.x),
+            y: Math.min(anchor.y, point.y),
+            w: Math.abs(point.x - anchor.x),
+            h: Math.abs(point.y - anchor.y),
+        });
+    };
+
+    const endMark = () => {
+        setMarkDragging(false);
+        markAnchorRef.current = null;
+    };
 
     const pick = (list: FileList | null) => {
         if (!list || locked) return;
@@ -99,14 +161,54 @@ export const GifPage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 </div>
             ) : null}
 
+            {gif.upload && removeWatermark ? (
+                <div className="gif-mark">
+                    <div
+                        className="gif-mark-canvas"
+                        ref={markRef}
+                        onMouseDown={startMark}
+                        onMouseMove={moveMark}
+                        onMouseUp={endMark}
+                        onMouseLeave={endMark}
+                    >
+                        <img src={gif.upload.previewUrl} alt={gif.upload.name} draggable={false} />
+                        {markRect ? (
+                            <div
+                                className="gif-mark-rect"
+                                style={{
+                                    left: `${markRect.x * 100}%`,
+                                    top: `${markRect.y * 100}%`,
+                                    width: `${markRect.w * 100}%`,
+                                    height: `${markRect.h * 100}%`,
+                                }}
+                            />
+                        ) : null}
+                    </div>
+                    <div className="gif-mark-hint">
+                        {markRect && markRect.w >= 0.005 && markRect.h >= 0.005
+                            ? "已框选水印区域，可重新拖拽调整"
+                            : "在图片上按住鼠标拖拽，框出水印所在区域（不框选无法去水印）"}
+                    </div>
+                </div>
+            ) : null}
+
             <div className="gif-actions">
                 <button
                     className="primary"
                     disabled={!gif.upload || locked}
-                    onClick={() => void gif.generate(style, Number(duration))}
+                    onClick={() => void gif.generate(style, Number(duration), size, removeWatermark, markRect)}
                 >
                     {gif.generating ? "生成中…" : "生成 GIF"}
                 </button>
+                <label className="gif-mark-toggle">
+                    <input
+                        type="checkbox"
+                        checked={removeWatermark}
+                        disabled={gif.generating}
+                        onChange={(e) => setRemoveWatermark(e.target.checked)}
+                    />
+                    去水印
+                </label>
                 <label className="gif-style">
                     风格
                     <select value={style} disabled={gif.generating} onChange={(e) => setStyle(e.target.value as GifStyle)}>
@@ -130,7 +232,17 @@ export const GifPage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                     />
                     秒
                 </label>
-                <span className="gif-hint">呼吸循环：25fps · 最长边 480px · 默认 3 秒</span>
+                <label className="gif-size">
+                    分辨率
+                    <select value={size} disabled={gif.generating} onChange={(e) => setSize(Number(e.target.value))}>
+                        {SIZE_OPTIONS.map((option) => (
+                            <option key={option.value} value={option.value}>
+                                {option.label}
+                            </option>
+                        ))}
+                    </select>
+                </label>
+                <span className="gif-hint">呼吸循环：25fps · 最长边 {size}px · 默认 5 秒</span>
             </div>
 
             {gif.error ? <div className="gif-error">{gif.error}</div> : null}
@@ -177,8 +289,17 @@ export const GifPage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                     </div>
                                     <div className="gif-item-actions">
                                         <a className="gif-download" href={item.gifUrl} download={`${item.slug}.gif`}>
-                                            下载
+                                            下载 GIF
                                         </a>
+                                        {item.stillUrl ? (
+                                            <a
+                                                className="gif-download"
+                                                href={item.stillUrl}
+                                                download={`${item.slug}.png`}
+                                            >
+                                                下载静图
+                                            </a>
+                                        ) : null}
                                         <button
                                             className="gif-copy"
                                             disabled={gif.copyingSlug !== null}

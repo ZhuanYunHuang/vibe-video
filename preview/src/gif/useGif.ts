@@ -9,6 +9,13 @@ export type GifUpload = {
     previewUrl: string;
 };
 
+export type WatermarkRect = {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+};
+
 export type GifHistoryItem = {
     slug: string;
     title: string;
@@ -21,6 +28,7 @@ export type GifHistoryItem = {
     createdAt: number;
     updatedAt: number;
     gifUrl: string;
+    stillUrl?: string;
     outDir: string;
 };
 
@@ -29,7 +37,10 @@ export const STYLE_OPTIONS: { value: GifStyle; label: string }[] = [{ value: "br
 export const GIF_MAX_BYTES = 30 * 1024 * 1024;
 export const GIF_MIN_DURATION = 1;
 export const GIF_MAX_DURATION = 10;
-export const GIF_DEFAULT_DURATION = 3;
+export const GIF_DEFAULT_DURATION = 5;
+export const GIF_DEFAULT_SIZE = 1080;
+export const GIF_MIN_SIZE = 240;
+export const GIF_MAX_SIZE = 1920;
 
 const ALLOWED_EXTS = [".png", ".jpg", ".jpeg", ".webp", ".bmp"];
 
@@ -137,7 +148,13 @@ export const useGif = () => {
     }, [upload, setPreviewUrl]);
 
     const generate = useCallback(
-        async (style: GifStyle, duration: number) => {
+        async (
+            style: GifStyle,
+            duration: number,
+            size: number,
+            removeWatermark: boolean,
+            watermark: WatermarkRect | null,
+        ) => {
             if (!upload) return;
             setError(null);
             setActionTip(null);
@@ -145,12 +162,27 @@ export const useGif = () => {
                 setError(`循环时间需在 ${GIF_MIN_DURATION}–${GIF_MAX_DURATION} 秒之间`);
                 return;
             }
+            if (!Number.isFinite(size) || size < GIF_MIN_SIZE || size > GIF_MAX_SIZE) {
+                setError(`分辨率需在 ${GIF_MIN_SIZE}–${GIF_MAX_SIZE} 之间`);
+                return;
+            }
+            if (removeWatermark && (!watermark || watermark.w < 0.005 || watermark.h < 0.005)) {
+                setError("请先在预览图上框选水印区域");
+                return;
+            }
             setGenerating(true);
             try {
                 const res = await fetch("/api/gif/generate", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ uploadId: upload.uploadId, style, duration }),
+                    body: JSON.stringify({
+                        uploadId: upload.uploadId,
+                        style,
+                        duration,
+                        size,
+                        removeWatermark,
+                        watermark: removeWatermark ? watermark : undefined,
+                    }),
                 });
                 const data = (await res.json()) as { item?: GifHistoryItem; error?: string };
                 if (!res.ok || !data.item) throw new Error(data.error ?? `生成失败 ${res.status}`);

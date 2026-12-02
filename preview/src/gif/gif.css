@@ -130,7 +130,8 @@
 }
 
 .gif-style,
-.gif-duration {
+.gif-duration,
+.gif-size {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -139,7 +140,8 @@
 }
 
 .gif-style select,
-.gif-duration input {
+.gif-duration input,
+.gif-size select {
     padding: 7px 10px;
     border: 1px solid var(--line);
     border-radius: 8px;
@@ -156,6 +158,59 @@
 .gif-hint {
     font-size: 11px;
     color: #5f6b80;
+}
+
+.gif-mark-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--sub);
+    cursor: pointer;
+    user-select: none;
+}
+
+.gif-mark-toggle input {
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+
+.gif-mark {
+    margin-top: 14px;
+}
+
+.gif-mark-canvas {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    overflow: hidden;
+    cursor: crosshair;
+    user-select: none;
+    touch-action: none;
+}
+
+.gif-mark-canvas img {
+    display: block;
+    max-width: 100%;
+    max-height: 380px;
+    height: auto;
+    pointer-events: none;
+}
+
+.gif-mark-rect {
+    position: absolute;
+    border: 1px solid var(--accent);
+    background: #f9731626;
+    box-shadow: 0 0 0 1px #00000055 inset;
+    pointer-events: none;
+}
+
+.gif-mark-hint {
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--sub);
 }
 
 .gif-error {

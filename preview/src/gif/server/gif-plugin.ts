@@ -6,9 +6,12 @@ import type { Plugin } from "vite";
 import {
     ALLOWED_IMAGE_EXTS,
     GIF_DEFAULT_DURATION,
+    GIF_DEFAULT_SIZE,
     GIF_MAX_BYTES,
     GIF_MAX_DURATION,
+    GIF_MAX_SIZE,
     GIF_MIN_DURATION,
+    GIF_MIN_SIZE,
     GIF_STYLE_LABEL,
     cleanupGifUploads,
     createUploadId,
@@ -21,6 +24,7 @@ import {
     resolveGifDir,
     resolveGifFile,
     type GifStyle,
+    type WatermarkRect,
 } from "./gif-job";
 
 const MAX_BODY = 64 * 1024;
@@ -160,14 +164,28 @@ const copyFileToClipboard = (file: string) =>
         });
     });
 
-const serveGif = (res: ServerResponse, file: string) => {
+const serveImage = (res: ServerResponse, file: string, contentType: string) => {
     const stat = fs.statSync(file);
     res.writeHead(200, {
-        "Content-Type": "image/gif",
+        "Content-Type": contentType,
         "Content-Length": stat.size,
         "Cache-Control": "no-store",
     });
     fs.createReadStream(file).pipe(res);
+};
+
+// 校验前端框选的水印区域（归一化坐标 0–1）
+const parseWatermark = (raw: unknown): WatermarkRect | string => {
+    if (!raw || typeof raw !== "object") return "请先在预览图上框选水印区域";
+    const record = raw as Record<string, unknown>;
+    const x = Number(record.x);
+    const y = Number(record.y);
+    const w = Number(record.w);
+    const h = Number(record.h);
+    if (![x, y, w, h].every((value) => Number.isFinite(value))) return "水印区域参数无效";
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1.0001 || y + h > 1.0001) return "水印区域超出图片范围";
+    if (w < 0.002 || h < 0.002) return "水印区域太小，请重新框选";
+    return { x, y, w, h };
 };
 
 // 图片生成动图接口：上传、生成、历史、下载、复制、打开目录
@@ -233,11 +251,25 @@ export const gifPlugin = ({ projectRoot }: { projectRoot: string }): Plugin => (
                         }
                         duration = value;
                     }
+                    let size = GIF_DEFAULT_SIZE;
+                    if (body.size !== undefined && body.size !== null) {
+                        const value = Number(body.size);
+                        if (!Number.isFinite(value) || value < GIF_MIN_SIZE || value > GIF_MAX_SIZE) {
+                            return json(res, 400, { error: `分辨率需在 ${GIF_MIN_SIZE}–${GIF_MAX_SIZE} 之间` });
+                        }
+                        size = value;
+                    }
+                    let watermark: WatermarkRect | null = null;
+                    if (body.removeWatermark === true) {
+                        const parsedWatermark = parseWatermark(body.watermark);
+                        if (typeof parsedWatermark === "string") return json(res, 400, { error: parsedWatermark });
+                        watermark = parsedWatermark;
+                    }
                     if (!readUploadMeta(projectRoot, uploadId)) return json(res, 400, { error: "上传文件已失效，请重新上传" });
                     if (generating) return json(res, 409, { error: "正在生成，请稍候" });
                     generating = true;
                     try {
-                        const item = await renderGif(projectRoot, uploadId, style as GifStyle, duration);
+                        const item = await renderGif(projectRoot, uploadId, style as GifStyle, duration, size, watermark);
                         return json(res, 200, { item });
                     } finally {
                         generating = false;
@@ -253,7 +285,7 @@ export const gifPlugin = ({ projectRoot }: { projectRoot: string }): Plugin => (
                     const name = url.searchParams.get("name") ?? "";
                     const found = resolveGifFile(projectRoot, slug, name);
                     if (!found) return json(res, 404, { error: "动图不存在" });
-                    return serveGif(res, found.abs);
+                    return serveImage(res, found.abs, found.contentType);
                 }
 
                 if (url.pathname === "/api/gif/history/open" && req.method === "POST") {
