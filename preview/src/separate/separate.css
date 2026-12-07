@@ -164,6 +164,38 @@
     white-space: nowrap;
 }
 
+.sep-bpm-cands {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.sep-bpm-cands-label {
+    font-size: 11px;
+    color: var(--sub);
+}
+
+.sep-bpm-cand {
+    padding: 4px 8px;
+    border: 1px dashed var(--line);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--sub);
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.sep-bpm-cand:hover {
+    border-color: var(--accent);
+    color: var(--accent-2);
+}
+
+.sep-bpm-cand:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
 .sep-target {
     display: inline-flex;
     align-items: center;
@@ -185,6 +217,13 @@
 
 .sep-target input:disabled {
     opacity: 0.45;
+}
+
+.sep-pitch-result {
+    color: #9fd0ff;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 11px;
+    white-space: nowrap;
 }
 
 .sep-mode {
@@ -289,6 +328,17 @@
     color: var(--accent-2);
     font-size: 12px;
     font-weight: 600;
+    white-space: nowrap;
+}
+
+.sep-bpm-key {
+    padding: 2px 8px;
+    border: 1px solid #3b4a63;
+    border-radius: 999px;
+    background: #151c28;
+    color: #9fd0ff;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 11px;
     white-space: nowrap;
 }
 

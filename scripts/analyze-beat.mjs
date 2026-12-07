@@ -42,7 +42,7 @@ const wavPath = join(workDir, "audio.wav");
 try {
   execFileSync(
     findFfmpeg(),
-    ["-hide_banner", "-loglevel", "error", "-y", "-i", audioPath, "-ac", "1", "-ar", String(SAMPLE_RATE), "-c:a", "pcm_s16le", wavPath],
+    ["-hide_banner", "-loglevel", "error", "-y", "-i", audioPath, "-vn", "-ac", "1", "-ar", String(SAMPLE_RATE), "-c:a", "pcm_s16le", wavPath],
     { stdio: ["ignore", "ignore", "inherit"] },
   );
 } catch {
@@ -247,6 +247,119 @@ console.log(`     优先选"强拍总表"里的拍；`);
 console.log("  3. 两个大卡点之间（约 6.8s）不要出现「画面在干等下一个转场」的空档，用内容跳变填满；");
 console.log("  4. 不要给整幅画面加每拍抖动，只让内容元素跟拍（否则观感会晕）。");
 console.log("  5. 场景 start/end 都取 16 的倍数拍，就能保证切场天然落在 4 小节边界上。");
+
+// ---------- 调性检测：chroma + Krumhansl-Schmuckler 模板相关 ----------
+const KEY_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const MAJOR_PROFILE = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+const MINOR_PROFILE = [6.33, 2.68, 3.52, 5.38, 2.6, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+
+const fftInPlace = (re, im) => {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      let t = re[i];
+      re[i] = re[j];
+      re[j] = t;
+      t = im[i];
+      im[i] = im[j];
+      im[j] = t;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (-2 * Math.PI) / len;
+    const wRe = Math.cos(ang);
+    const wIm = Math.sin(ang);
+    const half = len >> 1;
+    for (let i = 0; i < n; i += len) {
+      let curRe = 1;
+      let curIm = 0;
+      for (let j = 0; j < half; j++) {
+        const aRe = re[i + j];
+        const aIm = im[i + j];
+        const bRe = re[i + j + half] * curRe - im[i + j + half] * curIm;
+        const bIm = re[i + j + half] * curIm + im[i + j + half] * curRe;
+        re[i + j] = aRe + bRe;
+        im[i + j] = aIm + bIm;
+        re[i + j + half] = aRe - bRe;
+        im[i + j + half] = aIm - bIm;
+        const nextRe = curRe * wRe - curIm * wIm;
+        curIm = curRe * wIm + curIm * wRe;
+        curRe = nextRe;
+      }
+    }
+  }
+};
+
+const KEY_FFT = 8192;
+const KEY_HOP = 8192;
+const hann = new Float64Array(KEY_FFT);
+for (let i = 0; i < KEY_FFT; i++) hann[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (KEY_FFT - 1));
+const chroma = new Float64Array(12);
+const re = new Float64Array(KEY_FFT);
+const im = new Float64Array(KEY_FFT);
+let keyFrames = 0;
+for (let start = 0; start + KEY_FFT <= sampleCount; start += KEY_HOP) {
+  let energy = 0;
+  for (let i = 0; i < KEY_FFT; i++) {
+    const v = buf.readInt16LE(dataStart + (start + i) * 2) / 32768;
+    energy += v * v;
+    re[i] = v * hann[i];
+    im[i] = 0;
+  }
+  if (Math.sqrt(energy / KEY_FFT) < 0.008) continue;
+  fftInPlace(re, im);
+  for (let k = 1; k < KEY_FFT / 2; k++) {
+    const freq = (k * SAMPLE_RATE) / KEY_FFT;
+    if (freq < 80 || freq > 3000) continue;
+    const mag = Math.hypot(re[k], im[k]);
+    if (mag < 1e-4) continue;
+    const midi = 69 + 12 * Math.log2(freq / 440);
+    const pc = ((Math.round(midi) % 12) + 12) % 12;
+    chroma[pc] += mag;
+  }
+  keyFrames++;
+}
+
+if (keyFrames > 0) {
+  const mean = (arr) => arr.reduce((a, b) => a + b, 0) / arr.length;
+  const zscore = (arr) => {
+    const m = mean(arr);
+    const sd = Math.sqrt(mean(arr.map((v) => (v - m) ** 2))) || 1;
+    return arr.map((v) => (v - m) / sd);
+  };
+  const chromaZ = zscore(Array.from(chroma));
+  let best = { score: -Infinity, root: 0, mode: "major" };
+  let second = { score: -Infinity, root: 0, mode: "major" };
+  for (let root = 0; root < 12; root++) {
+    for (const [mode, profile] of [
+      ["major", MAJOR_PROFILE],
+      ["minor", MINOR_PROFILE],
+    ]) {
+      const pz = zscore(profile);
+      let s = 0;
+      for (let i = 0; i < 12; i++) s += chromaZ[(i + root) % 12] * pz[i];
+      s /= 12;
+      if (s > best.score) {
+        second = best;
+        best = { score: s, root, mode };
+      } else if (s > second.score) {
+        second = { score: s, root, mode };
+      }
+    }
+  }
+  console.log("\n=== 调性检测 ===");
+  console.log(`  KEY          ${KEY_NAMES[best.root]} ${best.mode}`);
+  console.log(`  KEY_LABEL    ${KEY_NAMES[best.root]} ${best.mode === "major" ? "大调" : "小调"}`);
+  console.log(`  KEY_SCORE    ${best.score.toFixed(3)}`);
+  console.log(`  KEY_ALT      ${KEY_NAMES[second.root]} ${second.mode} (${second.score.toFixed(3)})`);
+  console.log(`  KEY_FRAMES   ${keyFrames}`);
+} else {
+  console.log("\n=== 调性检测 ===");
+  console.log("  音频过轻或过短，未检测到调性");
+}
 
 rmSync(workDir, { recursive: true, force: true });
 console.log("\n完成。\n");

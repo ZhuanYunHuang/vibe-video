@@ -13,6 +13,8 @@ export type SeparateItemInput = {
     format?: OutputFormat;
     targetBpm?: number;
     sourceBpm?: number;
+    sourceKey?: string;
+    pitch?: number;
 };
 
 export type AudioOutput = {
@@ -34,6 +36,9 @@ export type AudioJobItem = {
     sourceBpm?: number;
     bpm: number | null;
     outputBpm?: number;
+    key?: string;
+    outputKey?: string;
+    pitch?: number;
     status: "pending" | "preparing" | "separating" | "encoding" | "done" | "error" | "canceled";
     stageLabel: string;
     progress: number;
@@ -58,6 +63,9 @@ export type UploadMeta = {
 export type BpmResult = {
     bpm: number;
     candidates: number[];
+    key?: string;
+    keyLabel?: string;
+    keyScore?: number;
 };
 
 export type HistoryOutput = {
@@ -76,6 +84,9 @@ export type HistoryItem = {
     bpm?: number;
     targetBpm?: number;
     outputBpm?: number;
+    key?: string;
+    sourceKey?: string;
+    pitch?: number;
     outDir: string;
     outputs: HistoryOutput[];
 };
@@ -161,6 +172,32 @@ const findDemucs = () => {
     return "demucs";
 };
 
+// 变调脚本跑在 Demucs 同一个 Python 环境里（parselmouth 已装在那里）
+const findPython = () => {
+    const fromEnv = process.env.DEMUCS_PYTHON;
+    if (fromEnv) return fromEnv;
+    if (process.platform === "win32") {
+        const appData = process.env.APPDATA;
+        if (appData) {
+            const uvTool = path.join(appData, "uv", "tools", "demucs", "Scripts", "python.exe");
+            if (fs.existsSync(uvTool)) return uvTool;
+        }
+        const sibling = path.join(path.dirname(findDemucs()), "python.exe");
+        if (fs.existsSync(sibling)) return sibling;
+    }
+    return process.platform === "win32" ? "python" : "python3";
+};
+
+// 专业时间拉伸（变速不变调），优先于 ffmpeg atempo
+const findRubberband = (projectRoot: string) => {
+    const fromEnv = process.env.RUBBERBAND_PATH;
+    if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+    const exeName = process.platform === "win32" ? "rubberband.exe" : "rubberband";
+    const local = path.join(projectRoot, "tools", "rubberband", exeName);
+    if (fs.existsSync(local)) return local;
+    return "";
+};
+
 const killProcessTree = (proc: ChildProcess | null) => {
     const pid = proc?.pid;
     if (!pid) return;
@@ -184,7 +221,13 @@ const runProcess = (
     new Promise((resolve, reject) => {
         let proc: ChildProcess;
         try {
-            proc = spawn(cmd, args, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+            proc = spawn(cmd, args, {
+                cwd,
+                windowsHide: true,
+                stdio: ["ignore", "pipe", "pipe"],
+                // Demucs（Python）默认用 GBK 控制台编码，打印中文/韩文等路径会直接报错，强制 UTF-8
+                env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" },
+            });
         } catch (err) {
             reject(err);
             return;
@@ -284,6 +327,45 @@ const historyFileUrl = (slug: string, variant: string, name: string) =>
 const bpmVariantKey = (bpm?: number | null) =>
     bpm && Number.isFinite(bpm) && bpm > 0 ? `bpm-${Number(bpm.toFixed(2))}` : "bpm-unknown";
 
+const pitchVariantSuffix = (pitch: number) => (pitch > 0 ? `-p${pitch}` : pitch < 0 ? `-m${-pitch}` : "");
+
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// 文件名里的调式后缀：C 大调 -> -C大调
+const keyFileSuffix = (key?: string) => (key ? `-${key.replace(/\s+/g, "")}` : "");
+
+const KEY_ROOTS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const KEY_ROOT_INDEX: Record<string, number> = {
+    C: 0,
+    "C#": 1,
+    Db: 1,
+    D: 2,
+    "D#": 3,
+    Eb: 3,
+    E: 4,
+    F: 5,
+    "F#": 6,
+    Gb: 6,
+    G: 7,
+    "G#": 8,
+    Ab: 8,
+    A: 9,
+    "A#": 10,
+    Bb: 10,
+    B: 11,
+};
+
+// 变调后的调性：根音移动 N 个半音，大小调性质不变
+const transposeKeyLabel = (keyLabel: string | undefined, semitones: number): string | undefined => {
+    if (!keyLabel || !semitones) return keyLabel;
+    const match = /^([A-G][#b]?)\s*(大调|小调)$/.exec(keyLabel.trim());
+    if (!match) return keyLabel;
+    const base = KEY_ROOT_INDEX[match[1]];
+    if (base === undefined) return keyLabel;
+    const root = KEY_ROOTS[(((base + semitones) % 12) + 12) % 12];
+    return `${root} ${match[2]}`;
+};
+
 const variantPattern = /^bpm-[A-Za-z0-9._-]+$/;
 
 const resolveVariantDir = (projectRoot: string, slug: string, variant: string): string | null => {
@@ -310,6 +392,9 @@ type HistoryMeta = {
     bpm?: number;
     targetBpm?: number;
     outputBpm?: number;
+    key?: string;
+    sourceKey?: string;
+    pitch?: number;
 };
 
 const readHistoryMeta = (file: string): HistoryMeta | null => {
@@ -326,7 +411,11 @@ const readHistoryMeta = (file: string): HistoryMeta | null => {
                 : targetBpm ?? bpm;
         const updatedAt =
             typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : raw.createdAt;
-        return { title: raw.title, mode: raw.mode, createdAt: raw.createdAt, updatedAt, bpm, targetBpm, outputBpm };
+        const key = typeof raw.key === "string" && raw.key.trim() ? raw.key.trim() : undefined;
+        const sourceKey = typeof raw.sourceKey === "string" && raw.sourceKey.trim() ? raw.sourceKey.trim() : undefined;
+        const pitchValue = typeof raw.pitch === "number" && Number.isFinite(raw.pitch) ? Math.round(raw.pitch) : 0;
+        const pitch = pitchValue !== 0 ? pitchValue : undefined;
+        return { title: raw.title, mode: raw.mode, createdAt: raw.createdAt, updatedAt, bpm, targetBpm, outputBpm, key, sourceKey, pitch };
     } catch {
         return null;
     }
@@ -357,17 +446,26 @@ export const listHistory = (projectRoot: string): HistoryItem[] => {
         for (const { variant, dir } of dirs) {
             const meta = readHistoryMeta(path.join(dir, "meta.json"));
             if (!meta) continue;
-            const names = new Set(fs.readdirSync(dir));
+            const names = fs.readdirSync(dir);
             const outputs = HISTORY_STEMS.flatMap(({ stem, label }) => {
-                const wavName = `${slug}-${stem}.wav`;
-                const mp3Name = `${slug}-${stem}.mp3`;
-                if (!names.has(wavName) && !names.has(mp3Name)) return [];
+                const pick = (ext: string) => {
+                    const prefix = `${slug}-${stem}`;
+                    return names.find(
+                        (name) =>
+                            name.startsWith(prefix) &&
+                            name.toLowerCase().endsWith(ext) &&
+                            (name.length === prefix.length + ext.length || name[prefix.length] === "-"),
+                    );
+                };
+                const wavName = pick(".wav");
+                const mp3Name = pick(".mp3");
+                if (!wavName && !mp3Name) return [];
                 return [
                     {
                         stem,
                         label,
-                        wavUrl: names.has(wavName) ? historyFileUrl(slug, variant, wavName) : "",
-                        mp3Url: names.has(mp3Name) ? historyFileUrl(slug, variant, mp3Name) : "",
+                        wavUrl: wavName ? historyFileUrl(slug, variant, wavName) : "",
+                        mp3Url: mp3Name ? historyFileUrl(slug, variant, mp3Name) : "",
                     },
                 ];
             });
@@ -381,6 +479,9 @@ export const listHistory = (projectRoot: string): HistoryItem[] => {
                 bpm: meta.bpm,
                 targetBpm: meta.targetBpm,
                 outputBpm: meta.outputBpm,
+                key: meta.key,
+                sourceKey: meta.sourceKey,
+                pitch: meta.pitch,
                 outDir: relative(projectRoot, dir),
                 outputs,
             });
@@ -394,7 +495,7 @@ export const resolveHistoryFile = (
     slug: string,
     variant: string,
     name: string,
-): { abs: string; contentType: string; title: string; outputBpm?: number } | null => {
+): { abs: string; contentType: string; title: string; outputBpm?: number; key?: string } | null => {
     if (path.basename(name) !== name || !name.startsWith(`${slug}-`)) return null;
     const ext = path.extname(name).toLowerCase();
     if (ext !== ".wav" && ext !== ".mp3") return null;
@@ -408,6 +509,7 @@ export const resolveHistoryFile = (
         contentType: ext === ".mp3" ? "audio/mpeg" : "audio/wav",
         title: meta?.title.trim() || slug,
         outputBpm: meta?.outputBpm,
+        key: meta?.key,
     };
 };
 
@@ -433,7 +535,16 @@ const analyzeBpmFile = async (projectRoot: string, file: string): Promise<BpmRes
     const candidates = Array.from(result.stdout.matchAll(/^\s*([\d.]+)\s+BPM\s+首拍/gm), (match) => Number(match[1]))
         .filter((value) => Number.isFinite(value) && value > 0)
         .slice(0, 5);
-    return { bpm, candidates };
+    const key = /^\s*KEY\s+([A-G][#b]?\s+(?:major|minor))\s*$/m.exec(result.stdout)?.[1]?.trim();
+    const keyLabel = /^\s*KEY_LABEL\s+([^\r\n]+)$/m.exec(result.stdout)?.[1]?.trim();
+    const keyScore = Number(/^\s*KEY_SCORE\s+(-?[\d.]+)\s*$/m.exec(result.stdout)?.[1]);
+    return {
+        bpm,
+        candidates,
+        key: key || undefined,
+        keyLabel: keyLabel || undefined,
+        keyScore: Number.isFinite(keyScore) ? keyScore : undefined,
+    };
 };
 
 export const detectBpm = async (projectRoot: string, uploadId: string): Promise<BpmResult> => {
@@ -523,14 +634,21 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
     item.stageLabel = "测量 BPM";
     item.progress = 10;
     let sourceBpm = item.sourceBpm;
-    if (!sourceBpm) {
+    let sourceKey = item.key;
+    if (!sourceBpm || !sourceKey) {
         try {
-            sourceBpm = (await detectBpm(job.projectRoot, item.uploadId)).bpm;
+            const detected = await detectBpm(job.projectRoot, item.uploadId);
+            sourceBpm = sourceBpm ?? detected.bpm;
+            sourceKey = sourceKey ?? detected.keyLabel;
         } catch (err) {
-            if (item.targetBpm) throw err;
+            if (!sourceBpm && item.targetBpm) throw err;
         }
     }
     item.bpm = sourceBpm ?? null;
+    item.key = sourceKey;
+    // 变调放到 Demucs 分离之后逐轨做：PSOLA 对整首混音会产生明显杂音，也会拖累分离质量
+    const pitch = item.pitch ?? 0;
+    item.outputKey = transposeKeyLabel(sourceKey, pitch);
     if (job.canceled) throw new Error("任务已取消");
     let targetBpmApplied: number | undefined;
     if (item.targetBpm && sourceBpm) {
@@ -539,14 +657,34 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
             item.stageLabel = "变速";
             item.progress = 12;
             const tempoWav = path.join(jobDir, "source-tempo.wav");
-            const tempo = await runProcess(
-                ff,
-                ["-hide_banner", "-loglevel", "error", "-y", "-i", sourceWav, "-filter:a", atempoChain(ratio), "-ar", "44100", "-c:a", "pcm_s16le", tempoWav],
-                job.projectRoot,
-                FFMPEG_TIMEOUT,
-            );
-            if (job.canceled) throw new Error("任务已取消");
-            if (tempo.code !== 0) throw new Error(`BPM 变速失败：${tail(tempo.stderr)}`);
+            const rubberband = findRubberband(job.projectRoot);
+            let tempoDone = false;
+            if (rubberband) {
+                try {
+                    // -T 按倍数改变速度（与 atempo 一致），-3 高精度引擎，时长变化但音高不变
+                    const tempo = await runProcess(
+                        rubberband,
+                        ["-q", "-3", "-T", String(ratio), demucsInput, tempoWav],
+                        job.projectRoot,
+                        FFMPEG_TIMEOUT,
+                    );
+                    if (job.canceled) throw new Error("任务已取消");
+                    if (tempo.code === 0 && fs.existsSync(tempoWav)) tempoDone = true;
+                } catch (err) {
+                    if (job.canceled) throw err;
+                    // Rubber Band 不可用时回退 atempo
+                }
+            }
+            if (!tempoDone) {
+                const tempo = await runProcess(
+                    ff,
+                    ["-hide_banner", "-loglevel", "error", "-y", "-i", demucsInput, "-filter:a", atempoChain(ratio), "-ar", "44100", "-c:a", "pcm_s16le", tempoWav],
+                    job.projectRoot,
+                    FFMPEG_TIMEOUT,
+                );
+                if (job.canceled) throw new Error("任务已取消");
+                if (tempo.code !== 0) throw new Error(`BPM 变速失败：${tail(tempo.stderr)}`);
+            }
             demucsInput = tempoWav;
         }
         // 差值极小（<0.5%）时不重复转码，但成品仍按用户输入的目标 BPM 记录
@@ -578,20 +716,44 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
     const stemDir = path.join(demucsOut, "htdemucs", base);
     const outputBpm = targetBpmApplied ?? sourceBpm;
     item.outputBpm = outputBpm;
-    const variant = bpmVariantKey(outputBpm);
+    const variant = `${bpmVariantKey(outputBpm)}${pitchVariantSuffix(pitch)}`;
     const outDirAbs = path.join(job.projectRoot, "out", "separate", item.slug, variant);
     fs.mkdirSync(outDirAbs, { recursive: true });
 
     const stems = stemsOf(item.mode);
     const outputs: AudioOutput[] = [];
+    const keySuffix = keyFileSuffix(item.outputKey);
     for (let i = 0; i < stems.length; i++) {
         const def = stems[i];
         const sourceStem = path.join(stemDir, def.file);
         if (!fs.existsSync(sourceStem)) throw new Error(`Demucs 未生成 ${def.file}`);
-        const wavName = `${item.slug}-${def.stem}.wav`;
-        const mp3Name = `${item.slug}-${def.stem}.mp3`;
+        const wavName = `${item.slug}-${def.stem}${keySuffix}.wav`;
+        const mp3Name = `${item.slug}-${def.stem}${keySuffix}.mp3`;
         const wavAbs = path.join(outDirAbs, wavName);
         const mp3Abs = path.join(outDirAbs, mp3Name);
+        // 同一版本重跑时清掉旧命名的成品，避免一个轨道留下多份文件
+        const stalePattern = new RegExp(`^${escapeRegExp(item.slug)}-${escapeRegExp(def.stem)}(?:-[^.]*)?\\.(?:wav|mp3)$`);
+        for (const entry of fs.readdirSync(outDirAbs)) {
+            if (stalePattern.test(entry)) fs.rmSync(path.join(outDirAbs, entry), { force: true });
+        }
+        // 鼓没有固定音高，变调只会把镲片弄糊，跳过；其余轨逐条变调
+        let encodeSource = sourceStem;
+        if (pitch !== 0 && def.stem !== "drums") {
+            item.stageLabel = "变调";
+            const pitchedWav = path.join(jobDir, `${def.stem}-pitch.wav`);
+            const script = path.join(job.projectRoot, "scripts", "pitch-shift.py");
+            if (!fs.existsSync(script)) throw new Error("缺少变调脚本 scripts/pitch-shift.py");
+            const shifted = await runProcess(
+                findPython(),
+                [script, sourceStem, pitchedWav, String(pitch)],
+                job.projectRoot,
+                FFMPEG_TIMEOUT,
+            );
+            if (job.canceled) throw new Error("任务已取消");
+            if (shifted.code !== 0) throw new Error(`变调失败：${tail(shifted.stderr || shifted.stdout)}`);
+            encodeSource = pitchedWav;
+            item.stageLabel = "转码";
+        }
         let wav = "";
         let mp3 = "";
         let wavUrl = "";
@@ -599,7 +761,7 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
         if (item.format === "mp3") {
             const encoded = await runProcess(
                 ff,
-                ["-hide_banner", "-loglevel", "error", "-y", "-i", sourceStem, "-c:a", "libmp3lame", "-b:a", "320k", mp3Abs],
+                ["-hide_banner", "-loglevel", "error", "-y", "-i", encodeSource, "-c:a", "libmp3lame", "-b:a", "320k", mp3Abs],
                 job.projectRoot,
                 FFMPEG_TIMEOUT,
             );
@@ -608,7 +770,7 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
             mp3 = relative(job.projectRoot, mp3Abs);
             mp3Url = fileUrl(job.jobId, mp3Name);
         } else {
-            fs.copyFileSync(sourceStem, wavAbs);
+            fs.copyFileSync(encodeSource, wavAbs);
             wav = relative(job.projectRoot, wavAbs);
             wavUrl = fileUrl(job.jobId, wavName);
         }
@@ -635,6 +797,9 @@ const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
             bpm: sourceBpm,
             targetBpm: targetBpmApplied,
             outputBpm,
+            key: item.outputKey,
+            sourceKey,
+            pitch: pitch || undefined,
             createdAt: existing?.createdAt ?? Date.now(),
             updatedAt: Date.now(),
         }),
@@ -713,6 +878,8 @@ export const startBatch = (
             format: input.format === "mp3" ? "mp3" : "wav",
             targetBpm: input.targetBpm,
             sourceBpm: input.sourceBpm,
+            key: input.sourceKey,
+            pitch: input.pitch,
             bpm: null,
             status: "pending",
             stageLabel: "排队中",

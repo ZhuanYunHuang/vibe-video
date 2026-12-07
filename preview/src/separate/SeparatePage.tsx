@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from "react";
-import { MAX_FILES, useSeparation, type OutputFormat, type SeparateMode } from "./useSeparation";
+import { MAX_FILES, transposeKeyLabel, useSeparation, type OutputFormat, type SeparateMode } from "./useSeparation";
 import "./separate.css";
 
 const MODE_OPTIONS: { value: SeparateMode; label: string; hint: string }[] = [
@@ -8,7 +8,7 @@ const MODE_OPTIONS: { value: SeparateMode; label: string; hint: string }[] = [
     { value: "four-stems", label: "乐器分离", hint: "鼓 / 贝斯 / 人声 / 其他" },
 ];
 
-const ACCEPT = ".mp3,.wav,.flac,.m4a,.aac,.ogg,.ncm,audio/*";
+const ACCEPT = ".mp3,.wav,.flac,.m4a,.aac,.ogg,.ncm,.mp4,audio/*,video/mp4";
 
 const prettySize = (bytes: number) => {
     if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
@@ -24,6 +24,17 @@ const formatTime = (ts: number) => {
 const modeLabel = (mode: SeparateMode) => MODE_OPTIONS.find((option) => option.value === mode)?.label ?? mode;
 
 const formatBpm = (value: number) => String(Math.round(value * 100) / 100);
+
+// 从成品 URL 的 name 参数取真实文件名（含调式后缀）
+const fileNameFromUrl = (url: string) => {
+    const match = /[?&]name=([^&]+)/.exec(url);
+    if (!match) return "";
+    try {
+        return decodeURIComponent(match[1]);
+    } catch {
+        return "";
+    }
+};
 
 const isRetempo = (item: { bpm?: number | null; targetBpm?: number }) =>
     Boolean(item.targetBpm && item.bpm && Math.abs(item.targetBpm - item.bpm) >= 0.01);
@@ -54,9 +65,12 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         }));
     }, [historyItems, sep.history]);
 
-    const copyToWechat = async (slug: string, variant: string, stem: string, preferWav: boolean) => {
+    const copyToWechat = async (slug: string, variant: string, stem: string, name: string) => {
         const key = `${slug}-${variant}-${stem}`;
-        const name = `${slug}-${stem}.${preferWav ? "wav" : "mp3"}`;
+        if (!name) {
+            setActionTip({ ok: false, text: "找不到成品文件名" });
+            return;
+        }
         setCopyingKey(key);
         setActionTip(null);
         try {
@@ -106,7 +120,7 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 <div>
                     <div className="eyebrow">AUDIO TOOL · DEMUCS</div>
                     <h1>歌曲分离</h1>
-                    <p>拖入歌曲，测 BPM、按目标 BPM 变速，再分离人声 / 伴奏 / 乐器。成品落到 out/separate/。</p>
+                    <p>拖入歌曲，测 BPM / 调性，按目标 BPM 变速、按半音变调（保持音色），再分离人声 / 伴奏 / 乐器。成品落到 out/separate/。</p>
                 </div>
                 <div className="sep-count">
                     已选 {sep.files.length}/{MAX_FILES}
@@ -130,7 +144,7 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 }}
             >
                 <div className="sep-drop-title">{sep.uploading > 0 ? `正在上传 ${sep.uploading} 个文件…` : "拖拽歌曲到这里，或点击选择文件"}</div>
-                <div className="sep-drop-sub">支持 mp3 / wav / flac / m4a / aac / ogg / ncm · 最多 {MAX_FILES} 首 · 单文件 ≤ 300MB</div>
+                <div className="sep-drop-sub">支持 mp3 / wav / flac / m4a / aac / ogg / ncm / mp4 · 最多 {MAX_FILES} 首 · 单文件 ≤ 300MB</div>
                 <input
                     ref={inputRef}
                     type="file"
@@ -146,6 +160,7 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
 
             {sep.files.map((file) => {
                 const bpm = file.bpm;
+                const shiftedKey = transposeKeyLabel(file.key, file.pitch);
                 const measuredBpm = file.bpmCandidates[0];
                 const atMeasured = bpm !== null && measuredBpm !== undefined && Math.abs(bpm - measuredBpm) < 0.005;
                 const doubleCandidate =
@@ -156,6 +171,7 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                     atMeasured && measuredBpm !== undefined
                         ? file.bpmCandidates.find((candidate) => Math.abs(measuredBpm / candidate - 2) < 0.05)
                         : undefined;
+                const otherCandidates = file.bpmCandidates.filter((candidate) => Math.abs(candidate - (bpm ?? -1)) >= 0.005);
                 return (
                 <div className="sep-file" key={file.uploadId}>
                     <div className="sep-file-main">
@@ -185,6 +201,14 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                             />
                             BPM
                         </label>
+                        {file.key ? (
+                            <span
+                                className="sep-bpm-key"
+                                title={file.keyScore !== null ? `调性置信度 ${file.keyScore.toFixed(3)}` : "自动检测的调性"}
+                            >
+                                {file.key}
+                            </span>
+                        ) : null}
                         <span className="sep-bpm-fix">
                             <button
                                 type="button"
@@ -217,6 +241,23 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                 </span>
                             ) : null}
                         </span>
+                        {otherCandidates.length ? (
+                            <span className="sep-bpm-cands">
+                                <span className="sep-bpm-cands-label">候选</span>
+                                {otherCandidates.map((candidate) => (
+                                    <button
+                                        key={candidate}
+                                        type="button"
+                                        className="sep-bpm-cand"
+                                        disabled={locked || file.measuring}
+                                        title="设为此 BPM"
+                                        onClick={() => sep.setBpm(file.uploadId, String(candidate))}
+                                    >
+                                        {formatBpm(candidate)}
+                                    </button>
+                                ))}
+                            </span>
+                        ) : null}
                         <label className="sep-target">
                             目标 BPM
                             <input
@@ -229,6 +270,20 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                 disabled={locked || file.bpm === null}
                                 onChange={(e) => sep.setTargetBpm(file.uploadId, e.target.value)}
                             />
+                        </label>
+                        <label className="sep-target">
+                            变调
+                            <input
+                                type="number"
+                                min={-12}
+                                max={12}
+                                step={1}
+                                value={file.pitch}
+                                disabled={locked}
+                                onChange={(e) => sep.setPitch(file.uploadId, e.target.value)}
+                            />
+                            半音
+                            {shiftedKey ? <span className="sep-pitch-result">→ {shiftedKey}</span> : null}
                         </label>
                     </div>
 
@@ -294,6 +349,12 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
 
                             <div className="sep-item-config">
                                 {item.outputBpm ? <span className="sep-bpm-badge">成品 {formatBpm(item.outputBpm)} BPM</span> : null}
+                                {item.outputKey ?? item.key ? (
+                                    <span className="sep-bpm-key">{item.outputKey ?? item.key}</span>
+                                ) : null}
+                                {item.pitch ? (
+                                    <span className="sep-bpm-key">变调 {item.pitch > 0 ? `+${item.pitch}` : item.pitch} 半音</span>
+                                ) : null}
                                 <span>
                                     {modeLabel(item.mode)}
                                     {item.bpm ? ` · 原曲 ${formatBpm(item.bpm)} BPM` : ""}
@@ -313,12 +374,12 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                             <audio className="sep-audio" controls preload="none" src={out.wavUrl || out.mp3Url} />
                                             <div className="sep-downloads">
                                                 {out.wavUrl ? (
-                                                    <a href={out.wavUrl} download={`${item.slug}-${out.stem}.wav`}>
+                                                    <a href={out.wavUrl} download={fileNameFromUrl(out.wavUrl) || `${item.slug}-${out.stem}.wav`}>
                                                         WAV
                                                     </a>
                                                 ) : null}
                                                 {out.mp3Url ? (
-                                                    <a href={out.mp3Url} download={`${item.slug}-${out.stem}.mp3`}>
+                                                    <a href={out.mp3Url} download={fileNameFromUrl(out.mp3Url) || `${item.slug}-${out.stem}.mp3`}>
                                                         MP3 320k
                                                     </a>
                                                 ) : null}
@@ -368,7 +429,7 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                 <span className="sep-history-group-title" title={group.title}>
                                     {group.title}
                                 </span>
-                                <span className="sep-history-group-count">{group.items.length} 个 BPM 版本</span>
+                                <span className="sep-history-group-count">{group.items.length} 个版本</span>
                             </div>
 
                             {group.items.map((item) => (
@@ -378,6 +439,8 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                             成品 {item.outputBpm ? `${formatBpm(item.outputBpm)} BPM` : "—"}
                                         </span>
                                         <span className="sep-item-stage">
+                                            {item.key ? `${item.key} · ` : ""}
+                                            {item.pitch ? `变调 ${item.pitch > 0 ? "+" : ""}${item.pitch} 半音 · ` : ""}
                                             {modeLabel(item.mode)} · {item.bpm ? `原曲 ${formatBpm(item.bpm)} BPM` : "BPM —"}
                                             {isRetempo(item) ? ` → 变速 ${formatBpm(item.targetBpm as number)} BPM` : " · 原速"} ·{" "}
                                             {formatTime(item.updatedAt)}
@@ -392,12 +455,12 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                                 <audio className="sep-audio" controls preload="none" src={out.wavUrl || out.mp3Url} />
                                                 <div className="sep-downloads">
                                                     {out.wavUrl ? (
-                                                        <a href={out.wavUrl} download={`${item.slug}-${out.stem}.wav`}>
+                                                        <a href={out.wavUrl} download={fileNameFromUrl(out.wavUrl) || `${item.slug}-${out.stem}.wav`}>
                                                             WAV
                                                         </a>
                                                     ) : null}
                                                     {out.mp3Url ? (
-                                                        <a href={out.mp3Url} download={`${item.slug}-${out.stem}.mp3`}>
+                                                        <a href={out.mp3Url} download={fileNameFromUrl(out.mp3Url) || `${item.slug}-${out.stem}.mp3`}>
                                                             MP3 320k
                                                         </a>
                                                     ) : null}
@@ -406,7 +469,12 @@ export const SeparatePage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                                         className="sep-copy"
                                                         disabled={copyingKey !== null}
                                                         onClick={() =>
-                                                            void copyToWechat(item.slug, item.variant, out.stem, Boolean(out.wavUrl))
+                                                            void copyToWechat(
+                                                                item.slug,
+                                                                item.variant,
+                                                                out.stem,
+                                                                fileNameFromUrl(out.wavUrl || out.mp3Url),
+                                                            )
                                                         }
                                                     >
                                                         {copyingKey === `${item.slug}-${item.variant}-${out.stem}` ? "复制中…" : "复制"}

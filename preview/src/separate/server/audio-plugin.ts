@@ -27,7 +27,7 @@ import {
 const MAX_UPLOAD = 300 * 1024 * 1024;
 const MAX_ITEMS = 5;
 const MAX_BODY = 64 * 1024;
-const ALLOWED_EXTS = new Set([".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".ncm"]);
+const ALLOWED_EXTS = new Set([".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".ncm", ".mp4"]);
 const MODES: SeparateMode[] = ["vocals", "two-stems", "four-stems"];
 
 const json = (res: ServerResponse, code: number, data: unknown) => {
@@ -146,13 +146,18 @@ const stageClipboardFile = (
     source: string,
     title: string,
     outputBpm?: number,
+    key?: string,
 ) => {
     const ext = path.extname(name).toLowerCase();
     const base = path.basename(name, path.extname(name));
-    const stem = base.startsWith(`${slug}-`) ? base.slice(slug.length + 1) : "";
+    const rest = base.startsWith(`${slug}-`) ? base.slice(slug.length + 1) : "";
+    // 文件名可能是「轨道」或「轨道-调式」，取第一段匹配轨道名
+    const stemKey = rest.split("-")[0];
     const safeTitle = sanitizeClipboardName(title) || slug;
-    const label = STEM_LABELS[stem] ?? stem;
-    const suffix = [label, outputBpm ? `${Number(outputBpm.toFixed(2))}BPM` : ""].filter(Boolean).join(" · ");
+    const label = STEM_LABELS[stemKey] ?? stemKey;
+    const suffix = [label, key ?? "", outputBpm ? `${Number(outputBpm.toFixed(2))}BPM` : ""]
+        .filter(Boolean)
+        .join(" · ");
     const displayName = suffix ? `${safeTitle}（${suffix}）${ext}` : `${safeTitle}${ext}`;
     const dir = path.join(projectRoot, "work", "clipboard");
     fs.mkdirSync(dir, { recursive: true });
@@ -268,7 +273,19 @@ const parseItems = (raw: unknown): SeparateItemInput[] | string => {
             if (!Number.isFinite(value) || value < 40 || value > 300) return "源 BPM 需在 40–300 之间";
             sourceBpm = value;
         }
-        items.push({ uploadId, mode: mode as SeparateMode, format, targetBpm, sourceBpm });
+        let sourceKey: string | undefined;
+        if (typeof record.sourceKey === "string" && record.sourceKey.trim()) {
+            const value = record.sourceKey.trim();
+            if (value.length > 32) return "非法调性";
+            sourceKey = value;
+        }
+        let pitch: number | undefined;
+        if (record.pitch !== undefined && record.pitch !== null) {
+            const value = Number(record.pitch);
+            if (!Number.isInteger(value) || value < -12 || value > 12) return "变调需为 -12 ~ +12 的整数半音";
+            if (value !== 0) pitch = value;
+        }
+        items.push({ uploadId, mode: mode as SeparateMode, format, targetBpm, sourceBpm, sourceKey, pitch });
     }
     return items;
 };
@@ -289,7 +306,7 @@ export const audioPlugin = ({ projectRoot }: { projectRoot: string }): Plugin =>
                     const name = sanitizeName(url.searchParams.get("name") ?? "");
                     const ext = path.extname(name).toLowerCase();
                     if (!ALLOWED_EXTS.has(ext)) {
-                        return json(res, 400, { error: "不支持的文件格式，请上传 mp3 / wav / flac / m4a / aac / ogg / ncm" });
+                        return json(res, 400, { error: "不支持的文件格式，请上传 mp3 / wav / flac / m4a / aac / ogg / ncm / mp4" });
                     }
                     const declared = Number(req.headers["content-length"] ?? 0);
                     if (declared > MAX_UPLOAD) return json(res, 413, { error: "文件超过 300MB 上限" });
@@ -347,6 +364,9 @@ export const audioPlugin = ({ projectRoot }: { projectRoot: string }): Plugin =>
                     return json(res, 200, {
                         bpm: Number(result.bpm.toFixed(2)),
                         candidates: result.candidates.map((value) => Number(value.toFixed(2))),
+                        key: result.key,
+                        keyLabel: result.keyLabel,
+                        keyScore: result.keyScore,
                     });
                 }
 
@@ -407,7 +427,7 @@ export const audioPlugin = ({ projectRoot }: { projectRoot: string }): Plugin =>
                     const name = typeof body.name === "string" ? body.name : "";
                     const found = resolveHistoryFile(projectRoot, slug, variant, name);
                     if (!found) return json(res, 404, { error: "历史成品不存在" });
-                    const staged = stageClipboardFile(projectRoot, slug, name, found.abs, found.title, found.outputBpm);
+                    const staged = stageClipboardFile(projectRoot, slug, name, found.abs, found.title, found.outputBpm, found.key);
                     await copyFileToClipboard(staged.dest);
                     return json(res, 200, { ok: true, name: staged.displayName });
                 }

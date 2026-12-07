@@ -11,6 +11,9 @@ export type UploadItem = {
     sizeBytes: number;
     bpm: number | null;
     bpmCandidates: number[];
+    key: string | null;
+    keyScore: number | null;
+    pitch: number;
     targetBpm: string;
     mode: SeparateMode;
     measuring: boolean;
@@ -34,6 +37,9 @@ export type AudioJobItem = {
     targetBpm?: number;
     bpm?: number | null;
     outputBpm?: number;
+    key?: string;
+    outputKey?: string;
+    pitch?: number;
     status: "pending" | "preparing" | "separating" | "encoding" | "done" | "error" | "canceled";
     stageLabel: string;
     progress: number;
@@ -66,13 +72,16 @@ export type HistoryItem = {
     bpm?: number;
     targetBpm?: number;
     outputBpm?: number;
+    key?: string;
+    sourceKey?: string;
+    pitch?: number;
     outDir: string;
     outputs: HistoryOutput[];
 };
 
 export const MAX_FILES = 5;
 const MAX_BYTES = 300 * 1024 * 1024;
-const ALLOWED_EXTS = [".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".ncm"];
+const ALLOWED_EXTS = [".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".ncm", ".mp4"];
 const TARGET_MIN = 40;
 const TARGET_MAX = 300;
 
@@ -85,6 +94,38 @@ const parseTargetBpm = (raw: string): number | undefined => {
 };
 
 const extOf = (name: string) => (name.match(/\.[^.]+$/)?.[0] ?? "").toLowerCase();
+
+const KEY_ROOTS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const KEY_ROOT_INDEX: Record<string, number> = {
+    C: 0,
+    "C#": 1,
+    Db: 1,
+    D: 2,
+    "D#": 3,
+    Eb: 3,
+    E: 4,
+    F: 5,
+    "F#": 6,
+    Gb: 6,
+    G: 7,
+    "G#": 8,
+    Ab: 8,
+    A: 9,
+    "A#": 10,
+    Bb: 10,
+    B: 11,
+};
+
+// 变调后的调性：根音移动 N 个半音，大/小调性质不变；解析失败返回 null
+export const transposeKeyLabel = (keyLabel: string | null, semitones: number): string | null => {
+    if (!keyLabel || !semitones) return null;
+    const match = /^([A-G][#b]?)\s*(大调|小调)$/.exec(keyLabel.trim());
+    if (!match) return null;
+    const base = KEY_ROOT_INDEX[match[1]];
+    if (base === undefined) return null;
+    const root = KEY_ROOTS[(((base + semitones) % 12) + 12) % 12];
+    return `${root} ${match[2]}`;
+};
 
 export const useSeparation = () => {
     const [files, setFiles] = useState<UploadItem[]>([]);
@@ -194,6 +235,9 @@ export const useSeparation = () => {
                         sizeBytes: data.sizeBytes ?? file.size,
                         bpm: null,
                         bpmCandidates: [],
+                        key: null,
+                        keyScore: null,
+                        pitch: 0,
                         targetBpm: "",
                         mode: "two-stems",
                         measuring: false,
@@ -231,12 +275,23 @@ export const useSeparation = () => {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ uploadId }),
             });
-            const data = (await res.json()) as { bpm?: number; candidates?: number[]; error?: string };
+            const data = (await res.json()) as {
+                bpm?: number;
+                candidates?: number[];
+                key?: string;
+                keyLabel?: string;
+                keyScore?: number;
+                error?: string;
+            };
             if (!res.ok || typeof data.bpm !== "number") throw new Error(data.error ?? `BPM 测量失败 ${res.status}`);
             const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+            const key = data.keyLabel ?? data.key ?? null;
+            const keyScore = typeof data.keyScore === "number" ? data.keyScore : null;
             setFiles((prev) =>
                 prev.map((file) =>
-                    file.uploadId === uploadId ? { ...file, bpm: data.bpm ?? null, bpmCandidates: candidates } : file,
+                    file.uploadId === uploadId
+                        ? { ...file, bpm: data.bpm ?? null, bpmCandidates: candidates, key, keyScore }
+                        : file,
                 ),
             );
         } catch (err) {
@@ -267,6 +322,19 @@ export const useSeparation = () => {
         );
     }, []);
 
+    // 变调半音数，0 表示不变调
+    const setPitch = useCallback((uploadId: string, value: string) => {
+        setFiles((prev) =>
+            prev.map((file) => {
+                if (file.uploadId !== uploadId) return file;
+                const trimmed = value.trim();
+                if (!trimmed) return { ...file, pitch: 0 };
+                const parsed = Number(trimmed);
+                return Number.isFinite(parsed) ? { ...file, pitch: Math.round(parsed) } : file;
+            }),
+        );
+    }, []);
+
     const start = useCallback(async () => {
         setError(null);
         if (!files.length) {
@@ -282,6 +350,10 @@ export const useSeparation = () => {
                 setError("目标 BPM 需在 40–300 之间");
                 return;
             }
+            if (!Number.isInteger(file.pitch) || file.pitch < -12 || file.pitch > 12) {
+                setError("变调需为 -12 ~ +12 的整数半音");
+                return;
+            }
         }
         try {
             const res = await fetch("/api/audio/separate", {
@@ -294,6 +366,8 @@ export const useSeparation = () => {
                         format,
                         targetBpm: parseTargetBpm(file.targetBpm),
                         sourceBpm: file.bpm ?? undefined,
+                        sourceKey: file.key ?? undefined,
+                        pitch: file.pitch || undefined,
                     })),
                 }),
             });
@@ -342,6 +416,7 @@ export const useSeparation = () => {
         measureBpm,
         setMode,
         setBpm,
+        setPitch,
         setTargetBpm,
         format,
         setFormat,
