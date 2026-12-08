@@ -77,7 +77,7 @@ export const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
                     // -T 按倍数改变速度（与 atempo 一致），-3 高精度引擎，时长变化但音高不变
                     const tempo = await runProcess(
                         rubberband,
-                        ["-q", "-3", "-T", String(ratio), demucsInput, tempoWav],
+                        ["-q", "-3", "--centre-focus", "-T", String(ratio), demucsInput, tempoWav],
                         job.projectRoot,
                         FFMPEG_TIMEOUT,
                     );
@@ -112,15 +112,25 @@ export const runItem = async (job: AudioJobInternal, item: AudioJobItem) => {
     item.progress = 15;
     const demucsOut = path.join(jobDir, "demucs");
     fs.mkdirSync(demucsOut, { recursive: true });
-    const args = ["-n", "htdemucs", "--shifts", "1", "--overlap", "0.25", "-d", device, "-o", demucsOut];
-    if (item.mode === "vocals" || item.mode === "two-stems") args.unshift("--two-stems=vocals");
-    args.push(demucsInput);
-    const separated = await runProcess(findDemucs(), args, job.projectRoot, 0, (chunk) => {
-        const matches = chunk.match(/(\d{1,3})%/g);
-        if (!matches) return;
-        const last = Number(matches[matches.length - 1].replace("%", ""));
-        if (Number.isFinite(last)) item.progress = Math.max(item.progress, 15 + Math.min(70, last * 0.7));
-    });
+    const runDemucs = (deviceName: "cuda" | "cpu") => {
+        const args = ["-n", "htdemucs", "--shifts", "1", "--overlap", "0.25", "-d", deviceName, "-o", demucsOut];
+        if (item.mode === "vocals" || item.mode === "two-stems") args.unshift("--two-stems=vocals");
+        args.push(demucsInput);
+        return runProcess(findDemucs(), args, job.projectRoot, 0, (chunk) => {
+            const matches = chunk.match(/(\d{1,3})%/g);
+            if (!matches) return;
+            const last = Number(matches[matches.length - 1].replace("%", ""));
+            if (Number.isFinite(last)) item.progress = Math.max(item.progress, 15 + Math.min(70, last * 0.7));
+        });
+    };
+    let separated = await runDemucs(device);
+    if (job.canceled) throw new Error("任务已取消");
+    // 显存不足 / CUDA 异常时自动回退 CPU，避免整首失败
+    if (separated.code !== 0 && device === "cuda" && /cuda|out of memory|cudnn|device-side assert/i.test(`${separated.stderr}\n${separated.stdout}`)) {
+        item.stageLabel = "分离中（CPU 回退）";
+        item.progress = 15;
+        separated = await runDemucs("cpu");
+    }
     if (job.canceled) throw new Error("任务已取消");
     if (separated.code !== 0) throw new Error(`Demucs 分离失败：${tail(separated.stderr || separated.stdout)}`);
 

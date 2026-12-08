@@ -26,9 +26,9 @@ def find_rubberband() -> str | None:
 
 
 def shift_with_rubberband(exe: str, src: str, dst: str, semitones: float) -> None:
-    # -q 静默、-3 用高精度 R3 引擎、-F 保持共振峰、-p 变调半音数
+    # -q 静默、-3 高精度 R3 引擎、-F 保持共振峰、--centre-focus 避免左右声道相位错开（人声发虚/发杂）
     proc = subprocess.run(
-        [exe, "-q", "-3", "-F", f"-p{semitones}", src, dst],
+        [exe, "-q", "-3", "--centre-focus", "-F", f"-p{semitones}", src, dst],
         capture_output=True,
         text=True,
     )
